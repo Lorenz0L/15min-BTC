@@ -1,6 +1,7 @@
 import math
 import unittest
 
+from kalshi_btc.chart import chart_bias
 from kalshi_btc.fees import taker_fee
 from kalshi_btc.predictor import choose_signal, predict_up
 
@@ -37,15 +38,54 @@ class FeeTests(unittest.TestCase):
 
 
 class SignalTests(unittest.TestCase):
-    def test_skip_when_edge_is_too_small(self):
-        side, edge = choose_signal(0.52, 0.50, 0.50, taker_fee, 0.05)
+    def test_skip_when_neither_side_is_in_the_band(self):
+        side, edge = choose_signal(0.52)
         self.assertEqual(side, "SKIP")
         self.assertIsNone(edge)
 
-    def test_up_when_model_clears_price_fee_and_margin(self):
-        side, edge = choose_signal(0.70, 0.50, 0.52, taker_fee, 0.05)
+    def test_up_when_model_is_inside_the_band(self):
+        side, edge = choose_signal(0.62)
         self.assertEqual(side, "UP")
-        self.assertGreater(edge, 0.05)
+        self.assertAlmostEqual(edge, 0.62)
+
+    def test_skip_long_shot_without_chart_support(self):
+        side, edge = choose_signal(0.16, chart_side="FLAT", spot=99_000, strike=100_000)
+        self.assertEqual(side, "SKIP")
+        self.assertIsNone(edge)
+
+    def test_skip_when_favorite_is_above_the_band(self):
+        side, edge = choose_signal(0.80)
+        self.assertEqual(side, "SKIP")
+        self.assertIsNone(edge)
+
+    def test_down_when_model_down_chance_is_inside_the_band(self):
+        side, edge = choose_signal(0.44)
+        self.assertEqual(side, "DOWN")
+        self.assertAlmostEqual(edge, 0.56)
+
+    def test_long_shot_needs_chart_support(self):
+        side, edge = choose_signal(
+            0.16, chart_side="FLAT", spot=99_000, strike=100_000
+        )
+        self.assertEqual(side, "SKIP")
+        self.assertIsNone(edge)
+
+    def test_long_shot_up_when_chart_is_rising_toward_the_target(self):
+        side, edge = choose_signal(
+            0.16, chart_side="UP", spot=99_000, strike=100_000
+        )
+        self.assertEqual(side, "UP")
+        self.assertIsNone(edge)
+
+
+class ChartTests(unittest.TestCase):
+    def test_rising_closes_are_read_as_up(self):
+        closes = [100_000 + i * 40 for i in range(16)]
+        self.assertEqual(chart_bias(closes, 0.0004), "UP")
+
+    def test_flat_closes_are_read_as_flat(self):
+        closes = [100_000] * 16
+        self.assertEqual(chart_bias(closes, 0.0004), "FLAT")
 
     def test_probability_formula_matches_normal_cdf_direction(self):
         # A one-sigma move up should be clearly above 50%, not a coin flip.

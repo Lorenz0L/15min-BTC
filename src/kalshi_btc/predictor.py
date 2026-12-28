@@ -27,23 +27,36 @@ def predict_up(spot, strike, mins_left, sigma_per_minute):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
-def choose_signal(p_up, yes_ask, no_ask, fee_fn, min_edge):
-    """Pick UP, DOWN, or SKIP.
+def choose_signal(
+    p_up,
+    min_prob=0.55,
+    max_prob=0.69,
+    chart_side=None,
+    spot=None,
+    strike=None,
+):
+    """Pick UP, DOWN, or SKIP from the model and chart only.
 
-    A side is interesting only when the model's probability beats the price
-    you would pay, plus the taker fee, plus a safety margin.
+    Contract price is ignored. A normal buy needs the model's chance inside
+    the allowed band. A long shot needs the chart moving toward that side.
     """
     if p_up is None:
         return "SKIP", None
 
-    best_side = "SKIP"
-    best_edge = None
-    for side, prob, ask in (("UP", p_up, yes_ask), ("DOWN", 1.0 - p_up, no_ask)):
-        fee = fee_fn(ask)
-        if fee is None:
-            continue
-        edge = prob - ask - fee
-        if edge > min_edge and (best_edge is None or edge > best_edge):
-            best_side = side
-            best_edge = edge
-    return best_side, best_edge
+    if min_prob <= p_up <= max_prob:
+        return "UP", p_up
+    p_down = 1.0 - p_up
+    if min_prob <= p_down <= max_prob:
+        return "DOWN", p_down
+
+    return _longshot(chart_side, spot, strike)
+
+
+def _longshot(chart_side, spot, strike):
+    if chart_side not in ("UP", "DOWN") or spot is None or strike is None:
+        return "SKIP", None
+    if chart_side == "UP" and spot < strike:
+        return "UP", None
+    if chart_side == "DOWN" and spot > strike:
+        return "DOWN", None
+    return "SKIP", None

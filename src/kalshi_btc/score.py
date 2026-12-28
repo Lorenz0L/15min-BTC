@@ -76,23 +76,18 @@ def score(conn=None):
 
     trades = conn.execute(
         """
-        SELECT side, price, fee, pnl, result
+        SELECT side, price, fee, pnl, result, exit_reason
         FROM paper_trades
-        WHERE result IN ('yes', 'no')
+        WHERE pnl IS NOT NULL
         """
     ).fetchall()
-    print(f"Paper trades settled: {len(trades)}")
+    print(f"Paper trades closed: {len(trades)}")
     if trades:
-        wins = sum(
-            1
-            for trade in trades
-            if (trade["side"] == "UP" and trade["result"] == "yes")
-            or (trade["side"] == "DOWN" and trade["result"] == "no")
-        )
+        wins = sum(1 for trade in trades if trade["pnl"] > 0)
         pnl = sum(trade["pnl"] for trade in trades)
-        print(f"  win rate {wins / len(trades):.1%}")
-        print(f"  net P&L  ${pnl:.2f}  (1 contract, ask fill, estimated fees)")
-        print("  Paper fills assume you always get the ask. Real fills can be worse.")
+        print(f"  profitable exits {wins / len(trades):.1%}")
+        print(f"  net P&L  ${pnl:.2f}  (1 contract, estimated fees)")
+        print("  Early exits sell at the bid. Settlement still pays $1 or $0.")
 
     if own:
         conn.close()

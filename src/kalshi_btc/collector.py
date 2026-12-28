@@ -5,9 +5,17 @@ This module never sends an order to Kalshi.
 
 from datetime import datetime, timezone
 
-from kalshi_btc.config import MAX_MINUTES_LEFT, MIN_EDGE, MIN_MINUTES_LEFT
+from kalshi_btc import config
+from kalshi_btc.chart import chart_bias
+from kalshi_btc.config import (
+    MAX_MINUTES_LEFT,
+    MAX_PROB,
+    MIN_MINUTES_LEFT,
+    MIN_PROB,
+)
 from kalshi_btc.fees import taker_fee
 from kalshi_btc.market_data import (
+    coinbase_closes,
     coinbase_sigma_per_minute,
     coinbase_spot,
     dollars,
@@ -15,6 +23,7 @@ from kalshi_btc.market_data import (
     open_btc_market,
 )
 from kalshi_btc.predictor import choose_signal, predict_up
+from kalshi_btc.settings import apply_exit_settings
 
 
 def _mins_left(close_time):
@@ -23,6 +32,7 @@ def _mins_left(close_time):
 
 
 def scan_once(conn):
+    apply_exit_settings(conn)
     market = open_btc_market()
     if market is None:
         print("No open KXBTC15M market")
@@ -49,11 +59,19 @@ def scan_once(conn):
     strike = float(strike)
     spot = coinbase_spot()
     sigma = coinbase_sigma_per_minute()
+    chart_side = chart_bias(coinbase_closes(), sigma)
     p_up = predict_up(spot, strike, mins, sigma)
 
     tradable = MIN_MINUTES_LEFT <= mins <= MAX_MINUTES_LEFT
     if tradable:
-        signal, edge = choose_signal(p_up, yes_ask, no_ask, taker_fee, MIN_EDGE)
+        signal, edge = choose_signal(
+            p_up,
+            MIN_PROB,
+            MAX_PROB,
+            chart_side=chart_side,
+            spot=spot,
+            strike=strike,
+        )
     else:
         signal, edge = "SKIP", None
 
@@ -61,8 +79,8 @@ def scan_once(conn):
         """
         INSERT INTO snapshots(
             ts, ticker, spot, strike, mins_left, sigma,
-            yes_bid, yes_ask, no_bid, no_ask, p_up, signal, edge
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            yes_bid, yes_ask, no_bid, no_ask, p_up, signal, edge, chart_side
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             datetime.now(timezone.utc).timestamp(),
@@ -78,25 +96,55 @@ def scan_once(conn):
             p_up,
             signal,
             edge,
+            chart_side,
         ),
     )
 
+    holding = open_paper_trade(conn, ticker)
     paper = None
-    if signal in ("UP", "DOWN"):
+    if holding is None and signal in ("UP", "DOWN"):
         paper = maybe_paper_trade(conn, ticker, signal, p_up, yes_ask, no_ask)
 
+    exit_trade = maybe_exit_trade(conn, ticker, yes_bid, no_bid)
     conn.commit()
 
-    p_text = "n/a" if p_up is None else f"{p_up:.0%}"
-    yes_text = "n/a" if yes_ask is None else f"{yes_ask:.2f}"
-    print(
-        f"{ticker}  {mins:4.1f}m left  "
-        f"BTC {spot:,.2f} vs {strike:,.2f}  "
-        f"model Up {p_text}  Up ask {yes_text}  -> {signal}"
-    )
-    if paper:
-        print(f"  paper {paper['side']} 1 @ {paper['price']:.2f}  fee {paper['fee']:.2f}")
+    if holding is None:
+        p_text = "n/a" if p_up is None else f"{p_up:.0%}"
+        yes_text = "n/a" if yes_ask is None else f"{yes_ask:.2f}"
+        buy = {"UP": "BUY UP", "DOWN": "BUY DOWN"}.get(signal, "DO NOT BUY")
+        print(
+            f"{ticker}  {mins:4.1f}m left  "
+            f"BTC {spot:,.2f} vs {strike:,.2f}  "
+            f"model Up {p_text}  Up ask {yes_text}  chart {chart_side}"
+        )
+        print(f"  {buy}")
+        if paper:
+            print(f"  paper {paper['side']} 1 @ {paper['price']:.2f}  fee {paper['fee']:.2f}")
+    else:
+        bid = yes_bid if holding["side"] == "UP" else no_bid
+        bid_text = "n/a" if bid is None else f"{bid:.2f}"
+        print(
+            f"{ticker}  {mins:4.1f}m left  "
+            f"holding {holding['side']} @ {holding['price']:.2f}  bid {bid_text}"
+        )
+        print("  waiting for stop, take profit, or window close")
+    if exit_trade:
+        print(
+            f"  paper SELL {exit_trade['side']} @ {exit_trade['exit_price']:.2f}  "
+            f"{exit_trade['reason']}  pnl ${exit_trade['pnl']:.2f}"
+        )
     return {"ticker": ticker, "signal": signal, "p_up": p_up}
+
+
+def open_paper_trade(conn, ticker):
+    """Return the open paper trade for this window, if one is still held."""
+    return conn.execute(
+        """
+        SELECT ticker, side, price, ts FROM paper_trades
+        WHERE ticker = ? AND pnl IS NULL
+        """,
+        (ticker,),
+    ).fetchone()
 
 
 def maybe_paper_trade(conn, ticker, signal, p_up, yes_ask, no_ask):
@@ -120,6 +168,52 @@ def maybe_paper_trade(conn, ticker, signal, p_up, yes_ask, no_ask):
         (ticker, datetime.now(timezone.utc).timestamp(), signal, price, fee, p_side),
     )
     return {"side": signal, "price": price, "fee": fee}
+
+
+def maybe_exit_trade(conn, ticker, yes_bid, no_bid):
+    """Sell an open paper contract if the bid hits stop loss or take profit."""
+    trade = conn.execute(
+        """
+        SELECT side, price, fee FROM paper_trades
+        WHERE ticker = ? AND pnl IS NULL
+        """,
+        (ticker,),
+    ).fetchone()
+    if trade is None:
+        return None
+
+    bid = yes_bid if trade["side"] == "UP" else no_bid
+    if bid is None or not 0 < bid < 1:
+        return None
+
+    reason = None
+    stop_pct = config.STOP_LOSS_PCT
+    take_pct = config.TAKE_PROFIT_PCT
+    if stop_pct is not None and bid <= trade["price"] * (1 - stop_pct / 100):
+        reason = "STOP LOSS"
+    elif take_pct is not None and bid >= trade["price"] * (1 + take_pct / 100):
+        reason = "TAKE PROFIT"
+    if reason is None:
+        return None
+
+    exit_fee = taker_fee(bid)
+    if exit_fee is None:
+        return None
+    pnl = bid - trade["price"] - trade["fee"] - exit_fee
+    conn.execute(
+        """
+        UPDATE paper_trades
+        SET exit_price = ?, exit_fee = ?, exit_reason = ?, exit_ts = ?, pnl = ?
+        WHERE ticker = ?
+        """,
+        (bid, exit_fee, reason, datetime.now(timezone.utc).timestamp(), pnl, ticker),
+    )
+    return {
+        "side": trade["side"],
+        "exit_price": bid,
+        "reason": reason,
+        "pnl": pnl,
+    }
 
 
 def settle(conn):
@@ -151,7 +245,7 @@ def settle(conn):
 
 def settle_paper(conn, ticker, result):
     trade = conn.execute(
-        "SELECT side, price, fee FROM paper_trades WHERE ticker = ? AND result IS NULL",
+        "SELECT side, price, fee FROM paper_trades WHERE ticker = ? AND pnl IS NULL",
         (ticker,),
     ).fetchone()
     if trade is None:
@@ -162,7 +256,11 @@ def settle_paper(conn, ticker, result):
     payout = 1.0 if won else 0.0
     pnl = payout - trade["price"] - trade["fee"]
     conn.execute(
-        "UPDATE paper_trades SET result = ?, pnl = ? WHERE ticker = ?",
+        """
+        UPDATE paper_trades
+        SET result = ?, pnl = ?, exit_reason = 'SETTLEMENT'
+        WHERE ticker = ?
+        """,
         (result, pnl, ticker),
     )
     return pnl

@@ -6,7 +6,7 @@ from kalshi_btc.config import DB_PATH
 
 
 def connect(path=DB_PATH):
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(
@@ -47,8 +47,29 @@ def connect(path=DB_PATH):
             fee REAL NOT NULL,
             p_side REAL,
             result TEXT,
-            pnl REAL
+            pnl REAL,
+            exit_price REAL,
+            exit_fee REAL,
+            exit_reason TEXT,
+            exit_ts REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
         );
         """
     )
+    snapshot_columns = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    if "chart_side" not in snapshot_columns:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN chart_side TEXT")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_trades)")}
+    for name, decl in (
+        ("exit_price", "REAL"),
+        ("exit_fee", "REAL"),
+        ("exit_reason", "TEXT"),
+        ("exit_ts", "REAL"),
+    ):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {name} {decl}")
     return conn

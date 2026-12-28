@@ -48,6 +48,16 @@ def coinbase_spot():
     return float(get_json(f"{COINBASE_BASE}/ticker")["price"])
 
 
+def coinbase_closes(lookback=60):
+    """Return 1-minute closes, oldest first.
+
+    Coinbase candles are [time, low, high, open, close, volume], newest first.
+    """
+    candles = get_json(f"{COINBASE_BASE}/candles", granularity=60)
+    newest_first = [float(row[4]) for row in candles[:lookback]]
+    return list(reversed(newest_first))
+
+
 def coinbase_sigma_per_minute(lookback=60):
     """Sample standard deviation of 1-minute log returns.
 

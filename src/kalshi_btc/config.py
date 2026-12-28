@@ -12,8 +12,11 @@ DB_PATH = "btc15m.db"
 # Seconds between scans. Kalshi caches public market reads for a few seconds.
 POLL_SECONDS = 20
 
-# Require the model to beat the ask by this much after the estimated taker fee.
-MIN_EDGE = 0.05
+# Buy decisions ignore the contract price. Paper P&L still subtracts the ask
+# and the estimated fee, so the score can show whether ignoring price lost money.
+# Buy when the model's chance for that side is inside this band.
+MIN_PROB = 0.55
+MAX_PROB = 0.69
 
 # Do not open a paper trade in the first or last part of the window.
 # The opening strike can post a little late, and the last minute is the
@@ -23,6 +26,14 @@ MAX_MINUTES_LEFT = 14.0
 
 # Paper trading assumes 1 contract, filled at the current ask.
 PAPER_CONTRACTS = 1
+
+# Early exit for paper trades, as a percent of the buy-in price.
+# Buy at 0.50 with TAKE_PROFIT_PCT 20 sells if the bid reaches 0.60.
+# The same entry with STOP_LOSS_PCT 20 sells if the bid falls to 0.40.
+# Set either value to None to turn that exit off and hold to settlement.
+# Starting the collector asks for these percentages.
+STOP_LOSS_PCT = 20.0
+TAKE_PROFIT_PCT = 20.0
 
 # Kalshi taker fee: round_up(multiplier * 0.07 * contracts * price * (1 - price)).
 # KXBTC15M currently lists fee_type quadratic and fee_multiplier 1.

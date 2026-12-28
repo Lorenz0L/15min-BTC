@@ -2,7 +2,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kalshi_btc.collector import maybe_paper_trade, settle_paper
+from kalshi_btc import config
+from kalshi_btc.collector import (
+    maybe_exit_trade,
+    maybe_paper_trade,
+    open_paper_trade,
+    settle_paper,
+)
 from kalshi_btc.db import connect
 from kalshi_btc.score import brier, window_rows
 
@@ -11,8 +17,14 @@ class PaperTradeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.conn = connect(Path(self.tmp.name) / "test.db")
+        self.old_stop = config.STOP_LOSS_PCT
+        self.old_take = config.TAKE_PROFIT_PCT
+        config.STOP_LOSS_PCT = 20.0
+        config.TAKE_PROFIT_PCT = 20.0
 
     def tearDown(self):
+        config.STOP_LOSS_PCT = self.old_stop
+        config.TAKE_PROFIT_PCT = self.old_take
         self.conn.close()
         self.tmp.cleanup()
 
@@ -37,6 +49,35 @@ class PaperTradeTests(unittest.TestCase):
         pnl = settle_paper(self.conn, "TEST-3", "yes")
         self.conn.commit()
         self.assertAlmostEqual(pnl, -0.42)
+
+    def test_take_profit_sells_when_bid_rises(self):
+        maybe_paper_trade(self.conn, "TEST-4", "UP", 0.60, 0.50, 0.52)
+        closed = maybe_exit_trade(self.conn, "TEST-4", 0.59, 0.41)
+        self.assertIsNone(closed)
+        closed = maybe_exit_trade(self.conn, "TEST-4", 0.60, 0.40)
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed["reason"], "TAKE PROFIT")
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT pnl, exit_reason FROM paper_trades WHERE ticker = 'TEST-4'"
+        ).fetchone()
+        self.assertEqual(row["exit_reason"], "TAKE PROFIT")
+        self.assertGreater(row["pnl"], 0)
+
+    def test_stop_loss_sells_when_bid_falls(self):
+        maybe_paper_trade(self.conn, "TEST-5", "UP", 0.60, 0.50, 0.52)
+        closed = maybe_exit_trade(self.conn, "TEST-5", 0.40, 0.60)
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed["reason"], "STOP LOSS")
+        self.assertLess(closed["pnl"], 0)
+
+    def test_open_trade_hides_later_predictions_until_exit(self):
+        maybe_paper_trade(self.conn, "TEST-6", "DOWN", 0.35, 0.62, 0.40)
+        self.conn.commit()
+        self.assertIsNotNone(open_paper_trade(self.conn, "TEST-6"))
+        maybe_exit_trade(self.conn, "TEST-6", 0.60, 0.32)
+        self.conn.commit()
+        self.assertIsNone(open_paper_trade(self.conn, "TEST-6"))
 
 
 class ScoreTests(unittest.TestCase):
