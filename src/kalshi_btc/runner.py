@@ -4,14 +4,16 @@ Streamlit reruns the page script, so the thread handle lives here instead of
 in dashboard.py.
 """
 
+import os
 import threading
 import time
 from pathlib import Path
 
-from kalshi_btc.collector import scan_once, settle
-from kalshi_btc.config import POLL_SECONDS
+from kalshi_btc.collector import check_hold, open_any_paper_trade, scan_once, settle
+from kalshi_btc.config import HOLD_POLL_SECONDS, POLL_SECONDS
 from kalshi_btc.db import connect
-from kalshi_btc.settings import load_status, set_status
+from kalshi_btc.settings import load_status, save_next_scan, set_status
+from kalshi_btc.train import maybe_retrain, retrain
 
 
 def _heartbeat_fresh(conn):
@@ -31,7 +33,38 @@ def _beat(conn):
         "INSERT OR REPLACE INTO settings(key, value) VALUES ('collector_heartbeat', ?)",
         (str(time.time()),),
     )
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('collector_pid', ?)",
+        (str(os.getpid()),),
+    )
     conn.commit()
+
+
+def heartbeat_fresh(conn):
+    return _heartbeat_fresh(conn)
+
+
+def collector_alive(conn):
+    return _heartbeat_fresh(conn) and _owner_alive(conn)
+
+
+def _owner_alive(conn):
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'collector_pid'"
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        pid = int(row["value"])
+    except ValueError:
+        return False
+    if pid == os.getpid():
+        return running()
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 ROOT = Path(__file__).resolve().parents[2]
 _LOCK = threading.Lock()
@@ -47,7 +80,7 @@ def start():
     global _THREAD, _STOP
     with _LOCK:
         conn = connect(ROOT / "btc15m.db")
-        fresh = _heartbeat_fresh(conn)
+        fresh = _heartbeat_fresh(conn) and _owner_alive(conn)
         conn.close()
         if running() or fresh:
             return
@@ -57,19 +90,31 @@ def start():
             conn = connect(ROOT / "btc15m.db")
             set_status(conn, "running")
             _beat(conn)
+            retrain(conn)
             try:
                 while not stop.is_set():
                     status, _detail = load_status(conn)
-                    if status != "running":
+                    if status == "stopped":
                         break
+                    holding = open_any_paper_trade(conn) is not None
+                    wait_for = HOLD_POLL_SECONDS if holding else POLL_SECONDS
                     try:
-                        scan_once(conn)
-                        settle(conn)
-                        set_status(conn, "running")
+                        set_status(conn, "scanning")
+                        _beat(conn)
+                        if holding:
+                            check_hold(conn)
+                            settle(conn)
+                        else:
+                            scan_once(conn)
+                            maybe_retrain(conn, settle(conn))
+                        set_status(conn, "waiting")
                         _beat(conn)
                     except Exception as exc:
                         set_status(conn, "error", str(exc))
-                    stop.wait(POLL_SECONDS)
+                    if open_any_paper_trade(conn) is not None:
+                        wait_for = HOLD_POLL_SECONDS
+                    save_next_scan(conn, time.time() + wait_for)
+                    stop.wait(wait_for)
             finally:
                 set_status(conn, "stopped")
                 conn.close()

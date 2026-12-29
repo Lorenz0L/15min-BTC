@@ -27,6 +27,38 @@ def predict_up(spot, strike, mins_left, sigma_per_minute):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
+def chart_confirms(side, chart_side=None, pattern=None):
+    """True when the chart or short pattern agrees and neither fights the side."""
+    against = "DOWN" if side == "UP" else "UP"
+    chart_side = chart_side or "FLAT"
+    pattern = pattern or "FLAT"
+    if chart_side == against or pattern == against:
+        return False
+    return chart_side == side or pattern == side
+
+
+def high_confidence_side(
+    p_up,
+    max_prob=0.69,
+    chart_side=None,
+    pattern=None,
+    spot=None,
+    strike=None,
+):
+    """Return UP or DOWN when a high chance is backed by the chart and price."""
+    if p_up is None or spot is None or strike is None:
+        return None
+    if p_up > max_prob:
+        side, on_side = "UP", spot >= strike
+    elif (1.0 - p_up) > max_prob:
+        side, on_side = "DOWN", spot <= strike
+    else:
+        return None
+    if on_side and chart_confirms(side, chart_side, pattern):
+        return side
+    return None
+
+
 def choose_signal(
     p_up,
     min_prob=0.55,
@@ -34,11 +66,14 @@ def choose_signal(
     chart_side=None,
     spot=None,
     strike=None,
+    pattern=None,
 ):
-    """Pick UP, DOWN, or SKIP from the model and chart only.
+    """Pick UP, DOWN, or SKIP from the model, chart, and pattern.
 
     Contract price is ignored. A normal buy needs the model's chance inside
-    the allowed band. A long shot needs the chart moving toward that side.
+    the allowed band. A high chance can still buy when the chart or pattern
+    agrees and BTC is already on that side of the target. A long shot needs
+    the chart moving toward that side.
     """
     if p_up is None:
         return "SKIP", None
@@ -47,6 +82,19 @@ def choose_signal(
         return "UP", p_up
     p_down = 1.0 - p_up
     if min_prob <= p_down <= max_prob:
+        return "DOWN", p_down
+
+    high = high_confidence_side(
+        p_up,
+        max_prob=max_prob,
+        chart_side=chart_side,
+        pattern=pattern,
+        spot=spot,
+        strike=strike,
+    )
+    if high == "UP":
+        return "UP", p_up
+    if high == "DOWN":
         return "DOWN", p_down
 
     return _longshot(chart_side, spot, strike)

@@ -2,10 +2,12 @@
 
 Places no orders and needs no API key.
 
-  python -m kalshi_btc          # open the local panel and scanner
+  python -m kalshi_btc          # start the panel, scanner, and training
   python -m kalshi_btc collect  # terminal scanner
   python -m kalshi_btc once     # one scan, then exit
   python -m kalshi_btc score    # accuracy and paper P&L so far
+  python -m kalshi_btc train    # retrain from settled windows
+  python -m kalshi_btc learn    # keep scanning and retraining
 """
 
 import subprocess
@@ -14,11 +16,12 @@ import time
 from pathlib import Path
 
 from kalshi_btc import config
-from kalshi_btc.collector import scan_once, settle
-from kalshi_btc.config import POLL_SECONDS
+from kalshi_btc.collector import check_hold, open_any_paper_trade, scan_once, settle
+from kalshi_btc.config import HOLD_POLL_SECONDS, POLL_SECONDS
 from kalshi_btc.db import connect
 from kalshi_btc.score import score
 from kalshi_btc.settings import apply_exit_settings, save_exit_settings
+from kalshi_btc.train import maybe_retrain, retrain
 
 
 def ask_percent(label, default):
@@ -59,14 +62,24 @@ def run_loop():
     print("Collecting KXBTC15M snapshots. No orders will be placed. Ctrl+C to stop.")
     try:
         while True:
+            settled = 0
             try:
-                scan_once(conn)
-                settled = settle(conn)
+                if open_any_paper_trade(conn) is not None:
+                    check_hold(conn)
+                    settled = settle(conn)
+                else:
+                    scan_once(conn)
+                    settled = settle(conn)
                 if settled:
                     print(f"  settled {settled} window(s)")
+                    report = maybe_retrain(conn, settled)
+                    if report:
+                        print(f"  train: {report['reason']}")
             except Exception as exc:
                 print("Error:", exc)
-            time.sleep(POLL_SECONDS)
+            time.sleep(
+                HOLD_POLL_SECONDS if open_any_paper_trade(conn) is not None else POLL_SECONDS
+            )
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
@@ -76,6 +89,8 @@ def run_loop():
 def launch_ui():
     root = Path(__file__).resolve().parents[2]
     dashboard = root / "dashboard.py"
+    print("Starting the panel, scanner, and training.")
+    print("Open http://127.0.0.1:8501 if the browser does not open.")
     raise SystemExit(
         subprocess.call(
             [
@@ -100,6 +115,50 @@ def main(argv=None):
     if command == "score":
         score()
         return
+    if command == "train":
+        conn = connect()
+        try:
+            report = retrain(conn)
+        finally:
+            conn.close()
+        print(report["reason"])
+        print(f"Settled windows used: {report['windows']}")
+        if report.get("walk_forward"):
+            walk = report["walk_forward"]
+            print(f"Walk-forward windows: {walk['windows']}")
+            print(f"  baseline Brier  {walk['baseline_brier']:.4f}")
+            print(f"  trained Brier   {walk['trained_brier']:.4f}")
+        print("Live model:", "trained" if report["active"] else "baseline")
+        return
+    if command == "learn":
+        conn = connect()
+        apply_exit_settings(conn)
+        print("Collecting and retraining. No orders will be placed. Ctrl+C to stop.")
+        try:
+            retrain(conn)
+            while True:
+                try:
+                    if open_any_paper_trade(conn) is not None:
+                        check_hold(conn)
+                        settled = settle(conn)
+                    else:
+                        scan_once(conn)
+                        settled = settle(conn)
+                    if settled:
+                        print(f"  settled {settled} window(s)")
+                        report = maybe_retrain(conn, settled)
+                        if report:
+                            print(f"  train: {report['reason']}")
+                except Exception as exc:
+                    print("Error:", exc)
+                time.sleep(
+                    HOLD_POLL_SECONDS if open_any_paper_trade(conn) is not None else POLL_SECONDS
+                )
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        finally:
+            conn.close()
+        return
     if command == "once":
         conn = connect()
         try:
@@ -114,5 +173,5 @@ def main(argv=None):
     if command == "run":
         launch_ui()
         return
-    print("Usage: python -m kalshi_btc [collect|once|score]")
+    print("Usage: python -m kalshi_btc [collect|learn|once|score|train]")
     sys.exit(2)

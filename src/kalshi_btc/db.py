@@ -63,6 +63,8 @@ def connect(path=DB_PATH):
     snapshot_columns = {row[1] for row in conn.execute("PRAGMA table_info(snapshots)")}
     if "chart_side" not in snapshot_columns:
         conn.execute("ALTER TABLE snapshots ADD COLUMN chart_side TEXT")
+    if "pattern" not in snapshot_columns:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN pattern TEXT")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_trades)")}
     for name, decl in (
         ("exit_price", "REAL"),

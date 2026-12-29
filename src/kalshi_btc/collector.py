@@ -6,7 +6,7 @@ This module never sends an order to Kalshi.
 from datetime import datetime, timezone
 
 from kalshi_btc import config
-from kalshi_btc.chart import chart_bias
+from kalshi_btc.chart import chart_bias, chart_pattern
 from kalshi_btc.config import (
     MAX_MINUTES_LEFT,
     MAX_PROB,
@@ -24,6 +24,7 @@ from kalshi_btc.market_data import (
 )
 from kalshi_btc.predictor import choose_signal, predict_up
 from kalshi_btc.settings import apply_exit_settings
+from kalshi_btc.train import apply_trained
 
 
 def _mins_left(close_time):
@@ -59,8 +60,10 @@ def scan_once(conn):
     strike = float(strike)
     spot = coinbase_spot()
     sigma = coinbase_sigma_per_minute()
-    chart_side = chart_bias(coinbase_closes(), sigma)
-    p_up = predict_up(spot, strike, mins, sigma)
+    closes = coinbase_closes()
+    chart_side = chart_bias(closes, sigma)
+    pattern = chart_pattern(closes)
+    p_up = apply_trained(conn, predict_up(spot, strike, mins, sigma), mins, chart_side)
 
     tradable = MIN_MINUTES_LEFT <= mins <= MAX_MINUTES_LEFT
     if tradable:
@@ -71,6 +74,7 @@ def scan_once(conn):
             chart_side=chart_side,
             spot=spot,
             strike=strike,
+            pattern=pattern,
         )
     else:
         signal, edge = "SKIP", None
@@ -79,8 +83,8 @@ def scan_once(conn):
         """
         INSERT INTO snapshots(
             ts, ticker, spot, strike, mins_left, sigma,
-            yes_bid, yes_ask, no_bid, no_ask, p_up, signal, edge, chart_side
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            yes_bid, yes_ask, no_bid, no_ask, p_up, signal, edge, chart_side, pattern
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             datetime.now(timezone.utc).timestamp(),
@@ -97,6 +101,7 @@ def scan_once(conn):
             signal,
             edge,
             chart_side,
+            pattern,
         ),
     )
 
@@ -107,8 +112,11 @@ def scan_once(conn):
 
     exit_trade = maybe_exit_trade(conn, ticker, yes_bid, no_bid)
     conn.commit()
+    already = conn.execute(
+        "SELECT side, pnl FROM paper_trades WHERE ticker = ?", (ticker,)
+    ).fetchone()
 
-    if holding is None:
+    if paper:
         p_text = "n/a" if p_up is None else f"{p_up:.0%}"
         yes_text = "n/a" if yes_ask is None else f"{yes_ask:.2f}"
         buy = {"UP": "BUY UP", "DOWN": "BUY DOWN"}.get(signal, "DO NOT BUY")
@@ -118,9 +126,8 @@ def scan_once(conn):
             f"model Up {p_text}  Up ask {yes_text}  chart {chart_side}"
         )
         print(f"  {buy}")
-        if paper:
-            print(f"  paper {paper['side']} 1 @ {paper['price']:.2f}  fee {paper['fee']:.2f}")
-    else:
+        print(f"  paper {paper['side']} 1 @ {paper['price']:.2f}  fee {paper['fee']:.2f}")
+    elif holding is not None:
         bid = yes_bid if holding["side"] == "UP" else no_bid
         bid_text = "n/a" if bid is None else f"{bid:.2f}"
         print(
@@ -128,12 +135,77 @@ def scan_once(conn):
             f"holding {holding['side']} @ {holding['price']:.2f}  bid {bid_text}"
         )
         print("  waiting for stop, take profit, or window close")
+    elif already is not None:
+        print(f"{ticker}  {mins:4.1f}m left  already traded this window")
+        print("  waiting for the window to close")
+    else:
+        p_text = "n/a" if p_up is None else f"{p_up:.0%}"
+        yes_text = "n/a" if yes_ask is None else f"{yes_ask:.2f}"
+        buy = {"UP": "BUY UP", "DOWN": "BUY DOWN"}.get(signal, "DO NOT BUY")
+        print(
+            f"{ticker}  {mins:4.1f}m left  "
+            f"BTC {spot:,.2f} vs {strike:,.2f}  "
+            f"model Up {p_text}  Up ask {yes_text}  chart {chart_side}"
+        )
+        print(f"  {buy}")
     if exit_trade:
         print(
             f"  paper SELL {exit_trade['side']} @ {exit_trade['exit_price']:.2f}  "
             f"{exit_trade['reason']}  pnl ${exit_trade['pnl']:.2f}"
         )
     return {"ticker": ticker, "signal": signal, "p_up": p_up}
+
+
+def open_any_paper_trade(conn):
+    """Return the open paper trade, if one is still held."""
+    return conn.execute(
+        """
+        SELECT ticker, side, price, ts FROM paper_trades
+        WHERE pnl IS NULL
+        ORDER BY ts DESC
+        LIMIT 1
+        """
+    ).fetchone()
+
+
+def check_hold(conn):
+    """Refresh the held contract price and sell if stop or take profit hits."""
+    apply_exit_settings(conn)
+    trade = open_any_paper_trade(conn)
+    if trade is None:
+        return None
+
+    market = market_by_ticker(trade["ticker"])
+    yes_bid = dollars(market.get("yes_bid_dollars"))
+    no_bid = dollars(market.get("no_bid_dollars"))
+    yes_ask = dollars(market.get("yes_ask_dollars"))
+    no_ask = dollars(market.get("no_ask_dollars"))
+    mins = _mins_left(market["close_time"]) if market.get("close_time") else None
+    conn.execute(
+        """
+        UPDATE snapshots
+        SET yes_bid = ?, no_bid = ?, yes_ask = ?, no_ask = ?,
+            mins_left = COALESCE(?, mins_left)
+        WHERE id = (
+            SELECT id FROM snapshots WHERE ticker = ? ORDER BY id DESC LIMIT 1
+        )
+        """,
+        (yes_bid, no_bid, yes_ask, no_ask, mins, trade["ticker"]),
+    )
+    exit_trade = maybe_exit_trade(conn, trade["ticker"], yes_bid, no_bid)
+    conn.commit()
+    bid = yes_bid if trade["side"] == "UP" else no_bid
+    bid_text = "n/a" if bid is None else f"{bid:.2f}"
+    print(
+        f"{trade['ticker']}  holding {trade['side']} @ {trade['price']:.2f}  "
+        f"bid {bid_text}"
+    )
+    if exit_trade:
+        print(
+            f"  paper SELL {exit_trade['side']} @ {exit_trade['exit_price']:.2f}  "
+            f"{exit_trade['reason']}  pnl ${exit_trade['pnl']:.2f}"
+        )
+    return exit_trade
 
 
 def open_paper_trade(conn, ticker):

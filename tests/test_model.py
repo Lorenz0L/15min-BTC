@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from kalshi_btc.chart import chart_bias
+from kalshi_btc.chart import chart_bias, chart_pattern
 from kalshi_btc.fees import taker_fee
 from kalshi_btc.predictor import choose_signal, predict_up
 
@@ -58,6 +58,34 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(side, "SKIP")
         self.assertIsNone(edge)
 
+    def test_high_up_buys_when_chart_agrees(self):
+        side, edge = choose_signal(
+            0.80, chart_side="UP", pattern="FLAT", spot=100_400, strike=100_000
+        )
+        self.assertEqual(side, "UP")
+        self.assertAlmostEqual(edge, 0.80)
+
+    def test_high_up_buys_when_pattern_agrees(self):
+        side, edge = choose_signal(
+            0.80, chart_side="FLAT", pattern="UP", spot=100_400, strike=100_000
+        )
+        self.assertEqual(side, "UP")
+        self.assertAlmostEqual(edge, 0.80)
+
+    def test_high_up_skips_when_pattern_fights(self):
+        side, edge = choose_signal(
+            0.80, chart_side="FLAT", pattern="DOWN", spot=100_400, strike=100_000
+        )
+        self.assertEqual(side, "SKIP")
+        self.assertIsNone(edge)
+
+    def test_high_down_buys_when_pattern_agrees(self):
+        side, edge = choose_signal(
+            0.18, chart_side="FLAT", pattern="DOWN", spot=99_600, strike=100_000
+        )
+        self.assertEqual(side, "DOWN")
+        self.assertAlmostEqual(edge, 0.82)
+
     def test_down_when_model_down_chance_is_inside_the_band(self):
         side, edge = choose_signal(0.44)
         self.assertEqual(side, "DOWN")
@@ -86,6 +114,14 @@ class ChartTests(unittest.TestCase):
     def test_flat_closes_are_read_as_flat(self):
         closes = [100_000] * 16
         self.assertEqual(chart_bias(closes, 0.0004), "FLAT")
+
+    def test_rising_closes_are_an_up_pattern(self):
+        closes = [100_000, 100_010, 100_020, 100_030, 100_040, 100_050, 100_060, 100_070]
+        self.assertEqual(chart_pattern(closes), "UP")
+
+    def test_falling_closes_are_a_down_pattern(self):
+        closes = [100_070, 100_060, 100_050, 100_040, 100_030, 100_020, 100_010, 100_000]
+        self.assertEqual(chart_pattern(closes), "DOWN")
 
     def test_probability_formula_matches_normal_cdf_direction(self):
         # A one-sigma move up should be clearly above 50%, not a coin flip.

@@ -3,7 +3,10 @@ import unittest
 from pathlib import Path
 
 from kalshi_btc import config
+from unittest.mock import patch
+
 from kalshi_btc.collector import (
+    check_hold,
     maybe_exit_trade,
     maybe_paper_trade,
     open_paper_trade,
@@ -63,6 +66,33 @@ class PaperTradeTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["exit_reason"], "TAKE PROFIT")
         self.assertGreater(row["pnl"], 0)
+
+    def test_hold_check_sells_when_the_bid_hits_the_stop(self):
+        maybe_paper_trade(self.conn, "TEST-HOLD", "UP", 0.60, 0.50, 0.52)
+        self.conn.execute(
+            """
+            INSERT INTO snapshots(
+                ts, ticker, spot, strike, mins_left, sigma,
+                yes_bid, yes_ask, no_bid, no_ask, p_up, signal, edge, chart_side
+            ) VALUES (1, 'TEST-HOLD', 100, 100, 8, 0.1, 0.50, 0.52, 0.48, 0.50, 0.60, 'UP', NULL, 'FLAT')
+            """
+        )
+        self.conn.commit()
+        market = {
+            "yes_bid_dollars": "0.40",
+            "no_bid_dollars": "0.60",
+            "yes_ask_dollars": "0.42",
+            "no_ask_dollars": "0.62",
+            "close_time": "2099-01-01T00:00:00Z",
+        }
+        with patch("kalshi_btc.collector.market_by_ticker", return_value=market):
+            closed = check_hold(self.conn)
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed["reason"], "STOP LOSS")
+        row = self.conn.execute(
+            "SELECT yes_bid FROM snapshots WHERE ticker = 'TEST-HOLD'"
+        ).fetchone()
+        self.assertEqual(row["yes_bid"], 0.40)
 
     def test_stop_loss_sells_when_bid_falls(self):
         maybe_paper_trade(self.conn, "TEST-5", "UP", 0.60, 0.50, 0.52)

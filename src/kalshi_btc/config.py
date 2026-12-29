@@ -10,13 +10,23 @@ COINBASE_BASE = "https://api.exchange.coinbase.com/products/BTC-USD"
 DB_PATH = "btc15m.db"
 
 # Seconds between scans. Kalshi caches public market reads for a few seconds.
-POLL_SECONDS = 20
+POLL_SECONDS = 10
+
+# While a paper trade is open, check the sell price this often.
+HOLD_POLL_SECONDS = 2
 
 # Buy decisions ignore the contract price. Paper P&L still subtracts the ask
 # and the estimated fee, so the score can show whether ignoring price lost money.
 # Buy when the model's chance for that side is inside this band.
+# Above MAX_PROB, still buy when the chart or pattern agrees and BTC is
+# already on that side of the target.
 MIN_PROB = 0.55
 MAX_PROB = 0.69
+
+# Retrain after windows settle. The live bot keeps the baseline formula until
+# the trained model beats it on later windows that were not used to fit it.
+MIN_TRAIN_WINDOWS = 24
+TRAIN_HOLDOUT_WINDOWS = 8
 
 # Do not open a paper trade in the first or last part of the window.
 # The opening strike can post a little late, and the last minute is the

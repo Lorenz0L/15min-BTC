@@ -64,3 +64,23 @@ def load_status(conn):
         for row in conn.execute("SELECT key, value FROM settings")
     }
     return rows.get("collector_status") or "stopped", rows.get("collector_detail") or ""
+
+
+def save_next_scan(conn, next_ts):
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('next_scan_ts', ?)",
+        (str(next_ts),),
+    )
+    conn.commit()
+
+
+def load_next_scan(conn):
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'next_scan_ts'"
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        return float(row["value"])
+    except ValueError:
+        return None
