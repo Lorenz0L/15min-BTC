@@ -44,6 +44,41 @@ def market_by_ticker(ticker):
     return get_json(f"{KALSHI_BASE}/markets/{ticker}")["market"]
 
 
+def quotes_from_market(market):
+    """Top-of-book prices from the slower market summary."""
+    return {
+        name: dollars(market.get(f"{name}_dollars"))
+        for name in ("yes_bid", "yes_ask", "no_bid", "no_ask")
+    }
+
+
+def _best_bid(levels):
+    prices = [float(price) for price, size in (levels or []) if float(size) > 0]
+    return max(prices) if prices else None
+
+
+def quotes_from_book(book):
+    """Turn Kalshi's bid-only order book into bids and asks for both sides.
+
+    A No bid at 0.30 is an offer to sell Yes at 0.70, and the reverse.
+    An empty side is reported as bid 0.00 and ask 1.00, like the summary does.
+    """
+    yes_bid = _best_bid(book.get("yes_dollars"))
+    no_bid = _best_bid(book.get("no_dollars"))
+    return {
+        "yes_bid": 0.0 if yes_bid is None else yes_bid,
+        "no_bid": 0.0 if no_bid is None else no_bid,
+        "yes_ask": 1.0 if no_bid is None else round(1.0 - no_bid, 4),
+        "no_ask": 1.0 if yes_bid is None else round(1.0 - yes_bid, 4),
+    }
+
+
+def orderbook_quotes(ticker):
+    """Live best prices straight from Kalshi's order book."""
+    payload = get_json(f"{KALSHI_BASE}/markets/{ticker}/orderbook", depth=1)
+    return quotes_from_book(payload["orderbook_fp"])
+
+
 def coinbase_spot():
     return float(get_json(f"{COINBASE_BASE}/ticker")["price"])
 

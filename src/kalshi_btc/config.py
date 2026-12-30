@@ -45,6 +45,11 @@ PAPER_CONTRACTS = 1
 STOP_LOSS_PCT = 20.0
 TAKE_PROFIT_PCT = 20.0
 
+# After take profit is reached, keep holding and trail a floor this far
+# under the highest sell price. The floor only moves up.
+RISING_FLOOR = True
+FLOOR_GAP = 0.10
+
 # Kalshi taker fee: round_up(multiplier * 0.07 * contracts * price * (1 - price)).
 # KXBTC15M currently lists fee_type quadratic and fee_multiplier 1.
 TAKER_FEE_RATE = 0.07

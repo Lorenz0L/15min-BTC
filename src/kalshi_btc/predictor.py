@@ -72,8 +72,7 @@ def choose_signal(
 
     Contract price is ignored. A normal buy needs the model's chance inside
     the allowed band. A high chance can still buy when the chart or pattern
-    agrees and BTC is already on that side of the target. A long shot needs
-    the chart moving toward that side.
+    agrees and BTC is already on that side of the target.
     """
     if p_up is None:
         return "SKIP", None
@@ -97,14 +96,4 @@ def choose_signal(
     if high == "DOWN":
         return "DOWN", p_down
 
-    return _longshot(chart_side, spot, strike)
-
-
-def _longshot(chart_side, spot, strike):
-    if chart_side not in ("UP", "DOWN") or spot is None or strike is None:
-        return "SKIP", None
-    if chart_side == "UP" and spot < strike:
-        return "UP", None
-    if chart_side == "DOWN" and spot > strike:
-        return "DOWN", None
     return "SKIP", None

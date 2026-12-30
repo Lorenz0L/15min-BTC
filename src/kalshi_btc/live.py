@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 
 from kalshi_btc.collector import open_paper_trade
+from kalshi_btc.exits import floor_price
 from kalshi_btc.predictor import high_confidence_side
 from kalshi_btc.config import (
     HOLD_POLL_SECONDS,
@@ -24,13 +25,25 @@ def _level(price, pct, direction):
     return price * (1 + pct / 100)
 
 
+def kalshi_up(yes_bid, yes_ask):
+    """Kalshi's implied chance of Up: the midpoint of the live bid and ask.
+
+    Rounded to a whole percent so the Up and Down sides add up to 100.
+    """
+    if yes_bid is None or yes_ask is None:
+        return None
+    if yes_bid <= 0 and yes_ask >= 1:
+        return None
+    return int((yes_bid + yes_ask) * 50 + 0.5 + 1e-6) / 100
+
+
 def latest_live(conn):
     """Return the latest window view, hiding later predictions while a trade is open."""
     snapshot = conn.execute(
         "SELECT * FROM snapshots ORDER BY id DESC LIMIT 1"
     ).fetchone()
     status, detail = load_status(conn)
-    stop_pct, take_pct = load_exit_settings(conn)
+    stop_pct, take_pct, floor_on, _floor_gap = load_exit_settings(conn)
     closed = conn.execute(
         """
         SELECT ticker, side, price, exit_price, exit_reason, pnl, exit_ts, ts
@@ -79,6 +92,13 @@ def latest_live(conn):
         return view
 
     snapshot = dict(snapshot)
+    quote = conn.execute(
+        "SELECT * FROM live_quotes WHERE ticker = ?", (snapshot["ticker"],)
+    ).fetchone()
+    if quote is not None and quote["ts"] >= snapshot["ts"]:
+        for name in ("yes_bid", "yes_ask", "no_bid", "no_ask", "mins_left"):
+            if quote[name] is not None:
+                snapshot[name] = quote[name]
     view["snapshot"] = snapshot
     view["age_seconds"] = max(0.0, now - snapshot["ts"])
     prior = conn.execute(
@@ -115,8 +135,12 @@ def latest_live(conn):
             "side": trade["side"],
             "price": trade["price"],
             "bid": bid,
+            "kalshi_up": kalshi_up(snapshot.get("yes_bid"), snapshot.get("yes_ask")),
             "stop_price": _level(trade["price"], stop_pct, "stop"),
             "take_price": _level(trade["price"], take_pct, "take"),
+            "peak_bid": trade.get("peak_bid"),
+            "floor_on": floor_on,
+            "floor_price": floor_price(trade.get("peak_bid")) if floor_on else None,
         }
     elif window_open and (trade_closed or later_than_buy):
         view["locked"] = True
@@ -226,7 +250,7 @@ def describe_action(view):
             f"bought at {_money(holding['price'])}. "
             f"The current sell price, the bid, is {_money(bid)}."
         )
-        if bid is not None and stop is not None and bid <= stop:
+        if bid is not None and stop is not None and 0 < bid <= stop:
             return {
                 "label": "SELL",
                 "tone": "sell",
@@ -241,7 +265,24 @@ def describe_action(view):
                     "The bot checks the bid on every scan.",
                 ],
             }
-        if bid is not None and take is not None and bid >= take:
+        floor = holding.get("floor_price")
+        armed = holding.get("floor_on") and floor is not None
+        if armed and bid is not None and bid <= floor:
+            return {
+                "label": "SELL",
+                "tone": "sell",
+                "headline": "Sell this paper trade",
+                "seeing": seeing,
+                "thinking": (
+                    f"The bid fell back to the rising floor at {_money(floor)}. "
+                    "Later predictions stay hidden until the trade is closed."
+                ),
+                "why": [
+                    "The rising floor stays 10 cents under the highest sell price.",
+                    "The bot checks the bid while the trade is open.",
+                ],
+            }
+        if not armed and bid is not None and take is not None and bid >= take:
             return {
                 "label": "SELL",
                 "tone": "sell",
@@ -256,17 +297,25 @@ def describe_action(view):
                     "The bot checks the bid on every scan.",
                 ],
             }
+        if armed:
+            exit_text = f"Stop is {_money(stop)}. Rising floor is {_money(floor)}."
+        elif holding.get("floor_on") and take is not None:
+            exit_text = (
+                f"Stop is {_money(stop)}. Take profit at {_money(take)} starts the rising floor."
+            )
+        else:
+            exit_text = f"Stop is {_money(stop)}. Take profit is {_money(take)}."
         return {
             "label": "HOLD",
             "tone": "hold",
             "headline": "Hold the open paper trade",
             "seeing": seeing,
             "thinking": (
-                "The bid is between the stop and take-profit prices. "
+                "Watching Kalshi's live price for your exit. "
                 "Later buy predictions stay hidden until this trade sells or the window closes."
             ),
             "why": [
-                f"Stop is {_money(stop)}. Take profit is {_money(take)}.",
+                exit_text,
                 "A small dip after the buy is normal. The bot sells only on the exit prices or at window close.",
             ],
         }
@@ -424,36 +473,6 @@ def describe_action(view):
                 _pattern_text(pattern),
             ],
         )
-    if chart == "UP" and spot is not None and strike is not None and spot < strike:
-        return result(
-            "BUY UP",
-            "up",
-            "Rare reverse: paper-buy Up",
-            (
-                "This is a long shot. BTC is still below the target, but the chart is rising toward it. "
-                "The bot ignores the cheap contract price on this rare setup."
-            ),
-            [
-                _band_text(favored_p),
-                _gap_text(spot, strike),
-                _chart_text(chart),
-            ],
-        )
-    if chart == "DOWN" and spot is not None and strike is not None and spot > strike:
-        return result(
-            "BUY DOWN",
-            "down",
-            "Rare reverse: paper-buy Down",
-            (
-                "This is a long shot. BTC is still above the target, but the chart is falling toward it. "
-                "The bot ignores the cheap contract price on this rare setup."
-            ),
-            [
-                _band_text(favored_p),
-                _gap_text(spot, strike),
-                _chart_text(chart),
-            ],
-        )
     return result(
         "DO NOT BUY",
         "wait",
@@ -461,8 +480,7 @@ def describe_action(view):
         (
             f"The bot currently favors {favored} at {_pct(favored_p)}. "
             f"{_band_text(favored_p)} "
-            "A high chance needs the chart or pattern on that same side. "
-            "A reverse long shot needs the chart moving back toward the target."
+            "A high chance needs the chart or pattern on that same side."
         ),
         [
             "DO NOT BUY is the action. The Up percent is the model's chance, not a buy signal.",

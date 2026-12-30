@@ -32,7 +32,7 @@ class LiveViewTests(unittest.TestCase):
 
     def test_saved_percents_round_trip(self):
         save_exit_settings(self.conn, 15.0, None)
-        self.assertEqual(load_exit_settings(self.conn), (15.0, None))
+        self.assertEqual(load_exit_settings(self.conn)[:2], (15.0, None))
 
     def test_live_view_shows_the_buy_call_on_the_buy_scan(self):
         now = time.time()
@@ -56,6 +56,19 @@ class LiveViewTests(unittest.TestCase):
         self.assertEqual(view["holding"]["side"], "DOWN")
         self.assertEqual(view["action"]["label"], "HOLD")
         self.assertEqual(view["snapshot"]["signal"], "UP")
+
+    def test_hold_view_uses_kalshi_live_odds(self):
+        now = time.time()
+        self.add_snapshot(now, "UP", 0.60, yes_bid=0.48)
+        maybe_paper_trade(self.conn, "TEST-1", "UP", 0.60, 0.50, 0.52)
+        self.conn.execute(
+            "INSERT INTO live_quotes VALUES ('TEST-1', ?, 5.0, 0.54, 0.56, 0.44, 0.46)",
+            (now + 1,),
+        )
+        view = latest_live(self.conn)
+        self.assertEqual(view["holding"]["bid"], 0.54)
+        self.assertAlmostEqual(view["holding"]["kalshi_up"], 0.55)
+        self.assertEqual(view["snapshot"]["mins_left"], 5.0)
 
     def test_live_view_stays_locked_after_exit_until_the_window_ends(self):
         save_exit_settings(self.conn, 20.0, 20.0)

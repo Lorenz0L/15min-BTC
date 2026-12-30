@@ -98,11 +98,18 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(side, "SKIP")
         self.assertIsNone(edge)
 
-    def test_long_shot_up_when_chart_is_rising_toward_the_target(self):
+    def test_chart_alone_does_not_buy_against_the_model(self):
+        # BTC above the target with a falling chart used to trigger a reverse
+        # Down buy even though the model gave Down only 28%.
         side, edge = choose_signal(
-            0.16, chart_side="UP", spot=99_000, strike=100_000
+            0.72, chart_side="DOWN", pattern="DOWN", spot=100_060, strike=100_000
         )
-        self.assertEqual(side, "UP")
+        self.assertEqual(side, "SKIP")
+        self.assertIsNone(edge)
+        side, edge = choose_signal(
+            0.16, chart_side="UP", pattern="UP", spot=99_000, strike=100_000
+        )
+        self.assertEqual(side, "SKIP")
         self.assertIsNone(edge)
 
 

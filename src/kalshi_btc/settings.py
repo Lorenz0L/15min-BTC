@@ -15,7 +15,11 @@ def _decode(raw, default):
     return float(raw)
 
 
-def save_exit_settings(conn, stop_pct, take_pct):
+def save_exit_settings(conn, stop_pct, take_pct, floor_on=None, floor_gap=None):
+    if floor_on is None:
+        floor_on = config.RISING_FLOOR
+    if floor_gap is None:
+        floor_gap = config.FLOOR_GAP
     conn.execute(
         "INSERT OR REPLACE INTO settings(key, value) VALUES ('stop_loss_pct', ?)",
         (_encode(stop_pct),),
@@ -24,9 +28,19 @@ def save_exit_settings(conn, stop_pct, take_pct):
         "INSERT OR REPLACE INTO settings(key, value) VALUES ('take_profit_pct', ?)",
         (_encode(take_pct),),
     )
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('rising_floor', ?)",
+        ("1" if floor_on else "0",),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('floor_gap', ?)",
+        (str(floor_gap),),
+    )
     conn.commit()
     config.STOP_LOSS_PCT = stop_pct
     config.TAKE_PROFIT_PCT = take_pct
+    config.RISING_FLOOR = bool(floor_on)
+    config.FLOOR_GAP = float(floor_gap)
 
 
 def load_exit_settings(conn):
@@ -36,14 +50,20 @@ def load_exit_settings(conn):
     }
     stop_pct = _decode(rows.get("stop_loss_pct"), config.STOP_LOSS_PCT)
     take_pct = _decode(rows.get("take_profit_pct"), config.TAKE_PROFIT_PCT)
-    return stop_pct, take_pct
+    floor_raw = rows.get("rising_floor")
+    floor_on = config.RISING_FLOOR if floor_raw is None else floor_raw == "1"
+    gap_raw = rows.get("floor_gap")
+    floor_gap = config.FLOOR_GAP if gap_raw is None else float(gap_raw)
+    return stop_pct, take_pct, floor_on, floor_gap
 
 
 def apply_exit_settings(conn):
-    stop_pct, take_pct = load_exit_settings(conn)
+    stop_pct, take_pct, floor_on, floor_gap = load_exit_settings(conn)
     config.STOP_LOSS_PCT = stop_pct
     config.TAKE_PROFIT_PCT = take_pct
-    return stop_pct, take_pct
+    config.RISING_FLOOR = floor_on
+    config.FLOOR_GAP = floor_gap
+    return stop_pct, take_pct, floor_on, floor_gap
 
 
 def set_status(conn, status, detail=""):

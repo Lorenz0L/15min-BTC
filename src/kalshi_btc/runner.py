@@ -9,7 +9,9 @@ import threading
 import time
 from pathlib import Path
 
+from kalshi_btc import broker
 from kalshi_btc.collector import check_hold, open_any_paper_trade, scan_once, settle
+from kalshi_btc.scalp import open_scalp_trades
 from kalshi_btc.config import HOLD_POLL_SECONDS, POLL_SECONDS
 from kalshi_btc.db import connect
 from kalshi_btc.settings import load_status, save_next_scan, set_status
@@ -76,6 +78,15 @@ def running():
     return _THREAD is not None and _THREAD.is_alive()
 
 
+def position_open(conn):
+    """True while a paper trade or a real Kalshi trade is still held."""
+    if open_any_paper_trade(conn) is not None:
+        return True
+    if open_scalp_trades(conn):
+        return True
+    return broker.open_live_trade(conn, broker.load_broker(conn)["env"]) is not None
+
+
 def start():
     global _THREAD, _STOP
     with _LOCK:
@@ -96,7 +107,7 @@ def start():
                     status, _detail = load_status(conn)
                     if status == "stopped":
                         break
-                    holding = open_any_paper_trade(conn) is not None
+                    holding = position_open(conn)
                     wait_for = HOLD_POLL_SECONDS if holding else POLL_SECONDS
                     try:
                         set_status(conn, "scanning")
@@ -111,7 +122,7 @@ def start():
                         _beat(conn)
                     except Exception as exc:
                         set_status(conn, "error", str(exc))
-                    if open_any_paper_trade(conn) is not None:
+                    if position_open(conn):
                         wait_for = HOLD_POLL_SECONDS
                     save_next_scan(conn, time.time() + wait_for)
                     stop.wait(wait_for)

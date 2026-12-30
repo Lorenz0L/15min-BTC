@@ -8,5 +8,7 @@ build/
 *.db
 *.pem
 *.key
+*.keys
+kalshi*key*
 .env
 .streamlit/secrets.toml
