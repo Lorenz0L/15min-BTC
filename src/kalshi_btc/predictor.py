@@ -67,33 +67,37 @@ def choose_signal(
     spot=None,
     strike=None,
     pattern=None,
+    yes_ask=None,
+    no_ask=None,
+    margin=None,
+    mins_left=None,
+    min_chance=None,
+    max_mins=None,
+    max_ask=None,
+    require_edge=True,
+    min_ask=None,
 ):
-    """Pick UP, DOWN, or SKIP from the model, chart, and pattern.
+    """Pick UP, DOWN, or SKIP for the main paper desk.
 
-    Contract price is ignored. A normal buy needs the model's chance inside
-    the allowed band. A high chance can still buy when the chart or pattern
-    agrees and BTC is already on that side of the target.
+    The main buy needs a high chance, BTC on that side of the target, and a
+    price that still clears the fee margin. Early in the window the chance
+    bar is higher.
+    Chart and pattern stay in the model. They are not a separate buy switch.
+    The unused band arguments remain so older callers still run.
     """
-    if p_up is None:
-        return "SKIP", None
+    from kalshi_btc.gates import safe_signal
 
-    if min_prob <= p_up <= max_prob:
-        return "UP", p_up
-    p_down = 1.0 - p_up
-    if min_prob <= p_down <= max_prob:
-        return "DOWN", p_down
-
-    high = high_confidence_side(
+    return safe_signal(
         p_up,
-        max_prob=max_prob,
-        chart_side=chart_side,
-        pattern=pattern,
-        spot=spot,
-        strike=strike,
+        yes_ask,
+        no_ask,
+        spot,
+        strike,
+        mins_left,
+        margin,
+        min_chance=min_chance,
+        max_mins=max_mins,
+        max_ask=max_ask,
+        require_edge=require_edge,
+        min_ask=min_ask,
     )
-    if high == "UP":
-        return "UP", p_up
-    if high == "DOWN":
-        return "DOWN", p_down
-
-    return "SKIP", None

@@ -6,6 +6,16 @@ __pycache__/
 dist/
 build/
 *.db
+*.db-journal
+backups/
+v2 trades.csv
+v3 eval archive paper.csv
+v3 eval archive scalp.csv
+high accuracy eval archive paper.csv
+high accuracy eval archive scalp.csv
+btc_5m.csv
+btc_1m.csv
+research_report.txt
 *.pem
 *.key
 *.keys

@@ -6,7 +6,8 @@ The first three tests sell at +$1 or -$1. The fourth puts $5 in, aims for
 stop, take profit, and rising floor as the paper desk. The sixth puts $5 in,
 aims for +$1, and waits until the loss reaches $2 before selling.
 Two extra tests sit on the Extra tab: one rides to the window close, and
-one reverses only when the live signal, chart, and expected value agree.
+one reverse mode that opens with the main high-accuracy buy, then flips only
+when the other side is priced, confirmed, and worth more than holding.
 """
 
 from datetime import datetime, timezone
@@ -14,7 +15,8 @@ from datetime import datetime, timezone
 from kalshi_btc import config
 from kalshi_btc.exits import decide_exit, stop_price, take_price
 from kalshi_btc.fees import taker_fee
-from kalshi_btc.predictor import chart_confirms, choose_signal
+from kalshi_btc.gates import priced_signal
+from kalshi_btc.predictor import chart_confirms
 
 # budget, profit target, stop loss. All values are dollars.
 EXPERIMENTS = (
@@ -206,6 +208,23 @@ def _open_extra_buys(conn, ticker, side, price, now):
         )
         opened.append({"budget": budget, "target": target, "stop_loss": stop_loss, "paid": paid})
     return opened
+
+
+def maybe_open_reverse(conn, ticker, side, price):
+    """Open the reverse test on its own price-test buy, once per window."""
+    if side not in ("UP", "DOWN") or price is None:
+        return []
+    return _open_style_buy(
+        conn,
+        ticker,
+        side,
+        price,
+        datetime.now(timezone.utc).timestamp(),
+        REVERSE_BUDGET,
+        REVERSE_TARGET,
+        REVERSE_STOP,
+        "reverse",
+    )
 
 
 def _open_style_buy(conn, ticker, side, price, now, budget, target, stop_loss, style):
@@ -419,15 +438,7 @@ def reverse_choice(trade, yes_bid, no_bid, yes_ask, no_ask, context):
     made, sell_fee = pnl_if_sold(trade["price"], trade["fee"], trade["count"], bid)
     if made is None or made >= 0:
         return None
-    signal, _edge = choose_signal(
-        p_up,
-        config.MIN_PROB,
-        config.MAX_PROB,
-        chart_side=chart_side,
-        spot=spot,
-        strike=strike,
-        pattern=pattern,
-    )
+    signal, _edge = priced_signal(p_up, yes_ask, no_ask)
     if signal != opposite:
         return None
     if not chart_confirms(opposite, chart_side, pattern):

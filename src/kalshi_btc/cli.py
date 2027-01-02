@@ -8,6 +8,8 @@ Places no orders and needs no API key.
   python -m kalshi_btc score    # accuracy and paper P&L so far
   python -m kalshi_btc train    # retrain from settled windows
   python -m kalshi_btc learn    # keep scanning and retraining
+  python -m kalshi_btc review   # compare the old band, price test, and high-accuracy buy
+  python -m kalshi_btc research # candle history, later-window scores, Kalshi backfill
 """
 
 import subprocess
@@ -19,6 +21,8 @@ from kalshi_btc import config
 from kalshi_btc.collector import check_hold, open_any_paper_trade, scan_once, settle
 from kalshi_btc.config import HOLD_POLL_SECONDS, POLL_SECONDS
 from kalshi_btc.db import connect
+from kalshi_btc.research import run_research
+from kalshi_btc.review import print_review, review_rules
 from kalshi_btc.score import score
 from kalshi_btc.settings import apply_exit_settings, save_exit_settings
 from kalshi_btc.train import maybe_retrain, retrain
@@ -115,6 +119,16 @@ def main(argv=None):
     if command == "score":
         score()
         return
+    if command == "review":
+        conn = connect()
+        try:
+            print_review(review_rules(conn))
+        finally:
+            conn.close()
+        return
+    if command == "research":
+        run_research()
+        return
     if command == "train":
         conn = connect()
         try:
@@ -173,5 +187,5 @@ def main(argv=None):
     if command == "run":
         launch_ui()
         return
-    print("Usage: python -m kalshi_btc [collect|learn|once|score|train]")
+    print("Usage: python -m kalshi_btc [collect|learn|once|score|train|review|research]")
     sys.exit(2)

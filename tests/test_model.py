@@ -38,79 +38,84 @@ class FeeTests(unittest.TestCase):
 
 
 class SignalTests(unittest.TestCase):
-    def test_skip_when_neither_side_is_in_the_band(self):
-        side, edge = choose_signal(0.52)
-        self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
-
-    def test_up_when_model_is_inside_the_band(self):
+    def test_skip_when_asks_are_missing(self):
         side, edge = choose_signal(0.62)
-        self.assertEqual(side, "UP")
-        self.assertAlmostEqual(edge, 0.62)
-
-    def test_skip_long_shot_without_chart_support(self):
-        side, edge = choose_signal(0.16, chart_side="FLAT", spot=99_000, strike=100_000)
         self.assertEqual(side, "SKIP")
         self.assertIsNone(edge)
 
-    def test_skip_when_favorite_is_above_the_band(self):
-        side, edge = choose_signal(0.80)
-        self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
-
-    def test_high_up_buys_when_chart_agrees(self):
+    def test_skip_a_cheap_underdog_even_when_the_price_test_clears(self):
         side, edge = choose_signal(
-            0.80, chart_side="UP", pattern="FLAT", spot=100_400, strike=100_000
-        )
-        self.assertEqual(side, "UP")
-        self.assertAlmostEqual(edge, 0.80)
-
-    def test_high_up_buys_when_pattern_agrees(self):
-        side, edge = choose_signal(
-            0.80, chart_side="FLAT", pattern="UP", spot=100_400, strike=100_000
-        )
-        self.assertEqual(side, "UP")
-        self.assertAlmostEqual(edge, 0.80)
-
-    def test_high_up_skips_when_pattern_fights(self):
-        side, edge = choose_signal(
-            0.80, chart_side="FLAT", pattern="DOWN", spot=100_400, strike=100_000
+            0.37,
+            spot=99_900,
+            strike=100_000,
+            mins_left=6,
+            yes_ask=0.30,
+            no_ask=0.71,
         )
         self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
+        self.assertLess(edge, 0.90)
 
-    def test_high_down_buys_when_pattern_agrees(self):
+    def test_skip_when_ask_is_richer_than_the_chance(self):
         side, edge = choose_signal(
-            0.18, chart_side="FLAT", pattern="DOWN", spot=99_600, strike=100_000
+            0.92,
+            spot=100_400,
+            strike=100_000,
+            mins_left=6,
+            yes_ask=0.90,
+            no_ask=0.12,
+        )
+        self.assertEqual(side, "SKIP")
+        self.assertLess(edge, 0.05)
+
+    def test_down_when_the_high_chance_and_price_both_clear(self):
+        side, edge = choose_signal(
+            0.08,
+            spot=99_600,
+            strike=100_000,
+            mins_left=6,
+            yes_ask=0.20,
+            no_ask=0.80,
         )
         self.assertEqual(side, "DOWN")
-        self.assertAlmostEqual(edge, 0.82)
+        self.assertAlmostEqual(edge, 0.92 - 0.80 - 0.02)
 
-    def test_down_when_model_down_chance_is_inside_the_band(self):
-        side, edge = choose_signal(0.44)
-        self.assertEqual(side, "DOWN")
-        self.assertAlmostEqual(edge, 0.56)
-
-    def test_long_shot_needs_chart_support(self):
+    def test_chart_alone_does_not_buy_an_expensive_contract(self):
         side, edge = choose_signal(
-            0.16, chart_side="FLAT", spot=99_000, strike=100_000
+            0.92,
+            chart_side="UP",
+            pattern="UP",
+            spot=100_400,
+            strike=100_000,
+            mins_left=6,
+            yes_ask=0.90,
+            no_ask=0.12,
         )
         self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
+        self.assertLess(edge, 0.05)
 
-    def test_chart_alone_does_not_buy_against_the_model(self):
-        # BTC above the target with a falling chart used to trigger a reverse
-        # Down buy even though the model gave Down only 28%.
+    def test_high_chance_buys_only_when_the_price_is_cheap_enough(self):
         side, edge = choose_signal(
-            0.72, chart_side="DOWN", pattern="DOWN", spot=100_060, strike=100_000
+            0.92,
+            spot=100_400,
+            strike=100_000,
+            mins_left=6,
+            yes_ask=0.80,
+            no_ask=0.22,
+        )
+        self.assertEqual(side, "UP")
+        self.assertAlmostEqual(edge, 0.92 - 0.80 - 0.02)
+
+    def test_skip_a_high_chance_while_too_much_time_remains(self):
+        side, edge = choose_signal(
+            0.92,
+            spot=100_400,
+            strike=100_000,
+            mins_left=10,
+            yes_ask=0.80,
+            no_ask=0.22,
         )
         self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
-        side, edge = choose_signal(
-            0.16, chart_side="UP", pattern="UP", spot=99_000, strike=100_000
-        )
-        self.assertEqual(side, "SKIP")
-        self.assertIsNone(edge)
+        self.assertGreater(edge, 0.05)
 
 
 class ChartTests(unittest.TestCase):

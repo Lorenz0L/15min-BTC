@@ -2,10 +2,15 @@
 
 import math
 import statistics
+import time
+from datetime import datetime, timezone
 
 import requests
 
 from kalshi_btc.config import COINBASE_BASE, KALSHI_BASE, SERIES
+
+CLOSED_STATUSES = {"closed", "settled", "finalized", "determined"}
+LIVE_CLOSE_MINUTES = 20
 
 SESSION = requests.Session()
 SESSION.headers.update(
@@ -25,16 +30,50 @@ def dollars(value):
     return float(value)
 
 
+def _close_minutes(close_time, now=None):
+    if not close_time:
+        return None
+    close = datetime.fromisoformat(str(close_time).replace("Z", "+00:00"))
+    stamp = datetime.now(timezone.utc) if now is None else now
+    return (close - stamp).total_seconds() / 60
+
+
+def market_is_live(market, now=None):
+    """True when this market is still inside a tradable 15-minute window."""
+    mins = _close_minutes(market.get("close_time"), now)
+    if mins is None or mins <= 0 or mins > LIVE_CLOSE_MINUTES:
+        return False
+    status = (market.get("status") or "").lower()
+    return status not in CLOSED_STATUSES
+
+
+def _live_markets(markets, now=None):
+    return [market for market in markets or [] if market_is_live(market, now)]
+
+
 def open_btc_market():
     """Return the open KXBTC15M market that closes soonest, or None."""
+    now = datetime.now(timezone.utc)
     payload = get_json(
         f"{KALSHI_BASE}/markets",
         series_ticker=SERIES,
         status="open",
         limit=20,
     )
-    markets = payload.get("markets") or []
-    live = [market for market in markets if market.get("close_time")]
+    live = _live_markets(payload.get("markets"), now)
+    if not live:
+        stamp = int(time.time())
+        try:
+            nearby = get_json(
+                f"{KALSHI_BASE}/markets",
+                series_ticker=SERIES,
+                min_close_ts=stamp - 60,
+                max_close_ts=stamp + LIVE_CLOSE_MINUTES * 60,
+                limit=20,
+            )
+        except requests.RequestException:
+            nearby = {"markets": []}
+        live = _live_markets(nearby.get("markets"), now)
     if not live:
         return None
     return min(live, key=lambda market: market["close_time"])
@@ -57,6 +96,18 @@ def _best_bid(levels):
     return max(prices) if prices else None
 
 
+def _best_bid_size(levels):
+    best_price = None
+    best_size = None
+    for price, size in levels or []:
+        price = float(price)
+        size = float(size)
+        if size > 0 and (best_price is None or price > best_price):
+            best_price = price
+            best_size = size
+    return best_size
+
+
 def quotes_from_book(book):
     """Turn Kalshi's bid-only order book into bids and asks for both sides.
 
@@ -70,6 +121,8 @@ def quotes_from_book(book):
         "no_bid": 0.0 if no_bid is None else no_bid,
         "yes_ask": 1.0 if no_bid is None else round(1.0 - no_bid, 4),
         "no_ask": 1.0 if yes_bid is None else round(1.0 - yes_bid, 4),
+        "yes_ask_size": _best_bid_size(book.get("no_dollars")),
+        "no_ask_size": _best_bid_size(book.get("yes_dollars")),
     }
 
 
@@ -83,14 +136,31 @@ def coinbase_spot():
     return float(get_json(f"{COINBASE_BASE}/ticker")["price"])
 
 
-def coinbase_closes(lookback=60):
-    """Return 1-minute closes, oldest first.
+def coinbase_candles(lookback=60, granularity=60):
+    """Return OHLC candles, oldest first.
 
     Coinbase candles are [time, low, high, open, close, volume], newest first.
     """
-    candles = get_json(f"{COINBASE_BASE}/candles", granularity=60)
-    newest_first = [float(row[4]) for row in candles[:lookback]]
-    return list(reversed(newest_first))
+    candles = get_json(f"{COINBASE_BASE}/candles", granularity=granularity)
+    newest_first = candles[:lookback]
+    rows = []
+    for time_, low, high, open_, close, volume in reversed(newest_first):
+        rows.append(
+            {
+                "time": time_,
+                "low": float(low),
+                "high": float(high),
+                "open": float(open_),
+                "close": float(close),
+                "volume": float(volume),
+            }
+        )
+    return rows
+
+
+def coinbase_closes(lookback=60):
+    """Return 1-minute closes, oldest first."""
+    return [candle["close"] for candle in coinbase_candles(lookback)]
 
 
 def coinbase_sigma_per_minute(lookback=60):

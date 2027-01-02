@@ -16,6 +16,9 @@ def _decode(raw, default):
 
 
 def save_exit_settings(conn, stop_pct, take_pct, floor_on=None, floor_gap=None):
+    from kalshi_btc.changelog import log_edit_if_changed
+
+    before = load_exit_settings(conn)
     if floor_on is None:
         floor_on = config.RISING_FLOOR
     if floor_gap is None:
@@ -41,6 +44,13 @@ def save_exit_settings(conn, stop_pct, take_pct, floor_on=None, floor_gap=None):
     config.TAKE_PROFIT_PCT = take_pct
     config.RISING_FLOOR = bool(floor_on)
     config.FLOOR_GAP = float(floor_gap)
+    after = (stop_pct, take_pct, bool(floor_on), float(floor_gap))
+    log_edit_if_changed(
+        conn,
+        "exit settings",
+        f"stop {before[0]}, take {before[1]}, floor {before[2]}, gap {before[3]}",
+        f"stop {after[0]}, take {after[1]}, floor {after[2]}, gap {after[3]}",
+    )
 
 
 def load_exit_settings(conn):

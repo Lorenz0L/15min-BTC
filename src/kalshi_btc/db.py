@@ -1,8 +1,65 @@
 """SQLite storage. The database file stays on this computer and is gitignored."""
 
 import sqlite3
+import time
 
 from kalshi_btc.config import DB_PATH
+
+
+def load_epoch(conn):
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'eval_epoch'"
+    ).fetchone()
+    if row is None or row["value"] in (None, ""):
+        return None
+    return float(row["value"])
+
+
+def load_score_epoch(conn):
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'score_epoch'"
+    ).fetchone()
+    if row is None or row["value"] in (None, ""):
+        return None
+    return float(row["value"])
+
+
+def save_score_epoch(conn, stamp=None):
+    stamp = time.time() if stamp is None else float(stamp)
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('score_epoch', ?)",
+        (str(stamp),),
+    )
+    conn.commit()
+    from kalshi_btc.changelog import write_log
+
+    write_log(
+        conn,
+        "edit",
+        "v3 score section",
+        "v3 scores start from this time. Earlier scores stay on the Score tab.",
+        ts=stamp,
+    )
+    return stamp
+
+
+def save_epoch(conn, stamp=None):
+    stamp = time.time() if stamp is None else float(stamp)
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('eval_epoch', ?)",
+        (str(stamp),),
+    )
+    conn.commit()
+    from kalshi_btc.changelog import write_log
+
+    write_log(
+        conn,
+        "edit",
+        "evaluation reset",
+        "Today P&L and scalp totals start from this time. Older rows stay stored.",
+        ts=stamp,
+    )
+    return stamp
 
 
 def connect(path=DB_PATH):
@@ -105,6 +162,115 @@ def connect(path=DB_PATH):
             value TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS decision_log (
+            id INTEGER PRIMARY KEY,
+            ts REAL NOT NULL,
+            ticker TEXT,
+            p_up REAL,
+            yes_ask REAL,
+            no_ask REAL,
+            signal TEXT,
+            edge REAL,
+            gates TEXT,
+            bought INTEGER NOT NULL DEFAULT 0,
+            votes TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS desk_log (
+            id INTEGER PRIMARY KEY,
+            ts REAL NOT NULL,
+            kind TEXT NOT NULL,
+            event TEXT NOT NULL,
+            detail TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS shadow_windows (
+            ticker TEXT PRIMARY KEY,
+            ts REAL NOT NULL,
+            first_side TEXT,
+            first_chance REAL,
+            first_ask REAL,
+            first_mins REAL,
+            best_side TEXT,
+            best_chance REAL,
+            best_ask REAL,
+            best_mins REAL,
+            best_edge REAL,
+            live_side TEXT,
+            live_ask REAL,
+            live_chance REAL,
+            skip_reason TEXT,
+            result TEXT,
+            best_pnl REAL,
+            live_pnl REAL,
+            why TEXT,
+            entry_side TEXT,
+            entry_ask REAL,
+            entry_chance REAL,
+            entry_mins REAL,
+            entry_edge REAL,
+            entry_pnl REAL,
+            miss_side TEXT,
+            miss_ask REAL,
+            miss_chance REAL,
+            miss_mins REAL,
+            miss_edge REAL,
+            miss_pnl REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS explore_trades (
+            ticker TEXT NOT NULL,
+            rule TEXT NOT NULL,
+            ts REAL NOT NULL,
+            side TEXT NOT NULL,
+            price REAL NOT NULL,
+            fee REAL NOT NULL,
+            contracts INTEGER NOT NULL,
+            budget REAL NOT NULL,
+            p_side REAL,
+            result TEXT,
+            pnl REAL,
+            PRIMARY KEY (ticker, rule)
+        );
+
+        CREATE TABLE IF NOT EXISTS hold_quotes (
+            id INTEGER PRIMARY KEY,
+            ticker TEXT NOT NULL,
+            ts REAL NOT NULL,
+            mins_left REAL,
+            bid REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS hold_quotes_ticker ON hold_quotes(ticker, ts);
+
+        CREATE TABLE IF NOT EXISTS stop_notes (
+            ticker TEXT NOT NULL,
+            stop_pct REAL NOT NULL,
+            stop_price REAL,
+            path_quotes INTEGER NOT NULL DEFAULT 0,
+            low_bid REAL,
+            hit INTEGER,
+            hit_ts REAL,
+            hit_bid REAL,
+            stop_pnl REAL,
+            hold_pnl REAL,
+            outcome TEXT,
+            saved REAL,
+            PRIMARY KEY (ticker, stop_pct)
+        );
+
+        CREATE TABLE IF NOT EXISTS trade_reviews (
+            ticker TEXT PRIMARY KEY,
+            ts REAL NOT NULL,
+            side TEXT NOT NULL,
+            pnl REAL NOT NULL,
+            exit_reason TEXT,
+            result TEXT,
+            won INTEGER,
+            votes TEXT,
+            why TEXT,
+            mins_left REAL
+        );
+
         CREATE TABLE IF NOT EXISTS scalp_trades (
             ticker TEXT NOT NULL,
             budget REAL NOT NULL,
@@ -137,6 +303,15 @@ def connect(path=DB_PATH):
         conn.execute("ALTER TABLE snapshots ADD COLUMN chart_side TEXT")
     if "pattern" not in snapshot_columns:
         conn.execute("ALTER TABLE snapshots ADD COLUMN pattern TEXT")
+    for name, decl in (
+        ("body", "REAL"),
+        ("upper_wick", "REAL"),
+        ("lower_wick", "REAL"),
+        ("trend", "TEXT"),
+        ("candle_pattern", "TEXT"),
+    ):
+        if name not in snapshot_columns:
+            conn.execute(f"ALTER TABLE snapshots ADD COLUMN {name} {decl}")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_trades)")}
     for name, decl in (
         ("exit_price", "REAL"),
@@ -144,12 +319,38 @@ def connect(path=DB_PATH):
         ("exit_reason", "TEXT"),
         ("exit_ts", "REAL"),
         ("peak_bid", "REAL"),
+        ("votes", "TEXT"),
+        ("contracts", "INTEGER"),
+        ("budget", "REAL"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {name} {decl}")
+    decision_columns = {row[1] for row in conn.execute("PRAGMA table_info(decision_log)")}
+    if "votes" not in decision_columns:
+        conn.execute("ALTER TABLE decision_log ADD COLUMN votes TEXT")
+    review_columns = {row[1] for row in conn.execute("PRAGMA table_info(trade_reviews)")}
+    if "mins_left" not in review_columns:
+        conn.execute("ALTER TABLE trade_reviews ADD COLUMN mins_left REAL")
     live_columns = {row[1] for row in conn.execute("PRAGMA table_info(live_trades)")}
     if "peak_bid" not in live_columns:
         conn.execute("ALTER TABLE live_trades ADD COLUMN peak_bid REAL")
+    shadow_columns = {row[1] for row in conn.execute("PRAGMA table_info(shadow_windows)")}
+    for name, decl in (
+        ("entry_side", "TEXT"),
+        ("entry_ask", "REAL"),
+        ("entry_chance", "REAL"),
+        ("entry_mins", "REAL"),
+        ("entry_edge", "REAL"),
+        ("entry_pnl", "REAL"),
+        ("miss_side", "TEXT"),
+        ("miss_ask", "REAL"),
+        ("miss_chance", "REAL"),
+        ("miss_mins", "REAL"),
+        ("miss_edge", "REAL"),
+        ("miss_pnl", "REAL"),
+    ):
+        if name not in shadow_columns:
+            conn.execute(f"ALTER TABLE shadow_windows ADD COLUMN {name} {decl}")
     _migrate_scalp_trades(conn)
     return conn
 

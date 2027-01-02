@@ -4,14 +4,16 @@ from datetime import datetime, timezone
 
 from kalshi_btc.collector import open_paper_trade
 from kalshi_btc.exits import floor_price
-from kalshi_btc.predictor import high_confidence_side
+from kalshi_btc.gates import safe_signal, side_edge
 from kalshi_btc.config import (
+    EDGE_MARGIN,
     HOLD_POLL_SECONDS,
     MAX_MINUTES_LEFT,
-    MAX_PROB,
     MIN_MINUTES_LEFT,
-    MIN_PROB,
     POLL_SECONDS,
+    SAFE_CHANCE,
+    SAFE_EARLY_CHANCE,
+    SAFE_MAX_MINUTES_LEFT,
 )
 from kalshi_btc.runner import collector_alive
 from kalshi_btc.settings import load_exit_settings, load_next_scan, load_status
@@ -95,7 +97,12 @@ def latest_live(conn):
     quote = conn.execute(
         "SELECT * FROM live_quotes WHERE ticker = ?", (snapshot["ticker"],)
     ).fetchone()
-    if quote is not None and quote["ts"] >= snapshot["ts"]:
+    quote_open = quote is not None and (
+        quote["mins_left"] is None or quote["mins_left"] > 0
+    )
+    # A closed book prints bid 0.00 / ask 1.00. Keep the last open reading
+    # until the next scan writes the new window.
+    if quote_open and quote["ts"] >= snapshot["ts"]:
         for name in ("yes_bid", "yes_ask", "no_bid", "no_ask", "mins_left"):
             if quote[name] is not None:
                 snapshot[name] = quote[name]
@@ -131,10 +138,17 @@ def latest_live(conn):
         view["locked"] = True
         trade = dict(trade)
         bid = snapshot["yes_bid"] if trade["side"] == "UP" else snapshot["no_bid"]
+        from kalshi_btc.stake import trade_count
+
+        count = trade_count(trade)
+        fee = trade.get("fee") or 0
         view["holding"] = {
             "side": trade["side"],
             "price": trade["price"],
             "bid": bid,
+            "count": count,
+            "paid": count * trade["price"] + fee,
+            "budget": trade.get("budget"),
             "kalshi_up": kalshi_up(snapshot.get("yes_bid"), snapshot.get("yes_ask")),
             "stop_price": _level(trade["price"], stop_pct, "stop"),
             "take_price": _level(trade["price"], take_pct, "take"),
@@ -150,12 +164,62 @@ def latest_live(conn):
         poll = view["poll_seconds"]
         view["seconds_to_scan"] = max(0.0, poll - view["age_seconds"])
         view["next_scan_ts"] = now + view["seconds_to_scan"]
+    from kalshi_btc.shadow import ENTRY_RULES, buy_limits, load_entry_rule
+
+    rule = load_entry_rule(conn).get("rule", "safe90")
+    snapshot_now = view.get("snapshot") or {}
+    mins_now = snapshot_now.get("mins_left")
+    trade = buy_limits(
+        rule,
+        mins_now,
+        snapshot_now.get("p_up"),
+        snapshot_now.get("yes_ask"),
+        snapshot_now.get("no_ask"),
+        snapshot_now.get("spot"),
+        snapshot_now.get("strike"),
+        snapshot_now.get("chart_side"),
+        snapshot_now.get("trend"),
+    )
+    chance, max_mins = trade["chance"], trade["max_mins"]
+    view["entry_rule"] = {
+        "rule": rule,
+        "chance": chance,
+        "max_mins": max_mins,
+        "max_ask": trade["max_ask"],
+        "min_ask": trade["min_ask"],
+        "margin": trade["margin"],
+        "require_edge": trade["require_edge"],
+        "late_chance": chance if mins_now is not None and mins_now <= SAFE_MAX_MINUTES_LEFT else 0.80,
+        "early_chance": (ENTRY_RULES.get(rule) or {}).get("early_chance"),
+    }
+    from kalshi_btc.stake import lose_streak, paper_budget
+
+    view["buy_in"] = paper_budget(conn)
+    view["lose_streak"] = lose_streak(conn)
     view["action"] = describe_action(view)
     return view
 
 
 def _money(value):
-    return "n/a" if value is None else f"{value:.2f}"
+    if value is None:
+        return "n/a"
+    if abs(value * 100 - round(value * 100)) > 1e-9:
+        return f"{value:.3f}"
+    return f"{value:.2f}"
+
+
+def _ask_range(entry):
+    if entry.get("min_ask") is not None:
+        return f"from {entry['min_ask']:.2f} to {entry['max_ask']:.2f}"
+    return f"of {entry['max_ask']:.2f} or less"
+
+
+def _ask_range_text(entry):
+    high = entry.get("max_ask")
+    low = entry.get("min_ask")
+    if low is not None:
+        return f"The ask has to be from {low:.2f} to {high:.2f}, so Kalshi also favors that side."
+    return f"The ask has to be {high:.2f} or less."
 
 
 def _pct(value):
@@ -189,20 +253,15 @@ def _pattern_text(pattern):
     }.get(pattern, "The short pattern is not clear yet.")
 
 
-def _band_text(p_side):
-    if p_side is None:
-        return "The model could not make a chance estimate."
-    if p_side < MIN_PROB:
-        return (
-            f"That side is {_pct(p_side)}, below the {_pct(MIN_PROB)} buy floor. "
-            "The bot treats that as too uncertain."
-        )
-    if p_side > MAX_PROB:
-        return (
-            f"That side is {_pct(p_side)}, above the {_pct(MAX_PROB)} cap. "
-            "A high chance still buys when the chart or pattern agrees and BTC is already on that side."
-        )
-    return f"That side is {_pct(p_side)}, inside the 55% to 69% buy band."
+def _edge_text(chance, ask):
+    edge = side_edge(chance, ask)
+    if edge is None:
+        return "The bot could not compare the chance with the ask and fee."
+    return (
+        f"Chance {_pct(chance)}, ask {_money(ask)}, edge {edge:+.0%} "
+        f"after the fee. A main buy needs at least {SAFE_CHANCE:.0%} "
+        f"and an ask of 88 cents or less."
+    )
 
 
 def _watch_only(view):
@@ -245,9 +304,12 @@ def describe_action(view):
         bid = holding.get("bid")
         stop = holding.get("stop_price")
         take = holding.get("take_price")
+        count = holding.get("count") or 1
+        paid = holding.get("paid")
+        paid_text = "" if paid is None else f" Paid ${paid:.2f} for {count} contracts."
         seeing = (
             f"You are looking at an open paper {holding['side']} trade, "
-            f"bought at {_money(holding['price'])}. "
+            f"bought at {_money(holding['price'])}.{paid_text} "
             f"The current sell price, the bid, is {_money(bid)}."
         )
         if bid is not None and stop is not None and 0 < bid <= stop:
@@ -401,93 +463,103 @@ def describe_action(view):
                 "Kalshi prices here are contract costs, not the bot's prediction.",
             ],
         )
-    if p_up is not None and MIN_PROB <= p_up <= MAX_PROB:
+    yes_ask = snapshot.get("yes_ask")
+    no_ask = snapshot.get("no_ask")
+    entry = view.get("entry_rule") or {}
+    min_chance = entry.get("chance", SAFE_CHANCE)
+    max_mins = entry.get("max_mins", SAFE_MAX_MINUTES_LEFT)
+    signal, edge = safe_signal(
+        p_up,
+        yes_ask,
+        no_ask,
+        spot,
+        strike,
+        mins,
+        margin=entry.get("margin"),
+        min_chance=min_chance,
+        max_mins=max_mins,
+        max_ask=entry.get("max_ask"),
+        require_edge=entry.get("require_edge", True),
+        min_ask=entry.get("min_ask"),
+    )
+    if signal == "UP":
         return result(
             "BUY UP",
             "up",
             "Paper-buy the Up contract",
             (
-                f"The bot gives Up {_pct(p_up)}, which is inside the 55% to 69% buy band. "
+                f"Up clears the high-accuracy buy. {_edge_text(p_up, yes_ask)} "
                 "BUY UP means the suggested paper trade is Up. It does not place a Kalshi order."
             ),
             [
-                "The bot ignores the contract price when it decides.",
+                f"The main buy needs at least {min_chance:.0%} and BTC on that side of the target.",
+                (
+                    _ask_range_text(entry)
+                    if entry.get("max_ask") is not None
+                    else "The ask plus the fee still has to leave room under that chance."
+                ),
                 _gap_text(spot, strike),
-                _chart_text(chart),
             ],
         )
-    if p_up is not None and MIN_PROB <= p_down <= MAX_PROB:
+    if signal == "DOWN":
         return result(
             "BUY DOWN",
             "down",
             "Paper-buy the Down contract",
             (
-                f"The bot gives Down {_pct(p_down)}, which is inside the 55% to 69% buy band. "
+                f"Down clears the high-accuracy buy. {_edge_text(p_down, no_ask)} "
                 "BUY DOWN means the suggested paper trade is Down. It does not place a Kalshi order."
             ),
             [
-                "The bot ignores the contract price when it decides.",
+                f"The main buy needs at least {min_chance:.0%} and BTC on that side of the target.",
+                (
+                    _ask_range_text(entry)
+                    if entry.get("max_ask") is not None
+                    else "The ask plus the fee still has to leave room under that chance."
+                ),
                 _gap_text(spot, strike),
-                _chart_text(chart),
             ],
         )
-    high = high_confidence_side(
-        p_up,
-        max_prob=MAX_PROB,
-        chart_side=chart,
-        pattern=pattern,
-        spot=spot,
-        strike=strike,
+    favored_ask = yes_ask if favored == "Up" else no_ask
+    wait_reason = (
+        f"The main buy waits until {max_mins:.0f} minutes are left."
+        if mins > max_mins
+        else (
+            (
+                f"Before 8 minutes left, the main buy needs {favored} at least {min_chance:.0%}, "
+                "BTC on that side of the target, "
+                + (
+                    f"and an ask {_ask_range(entry)}."
+                    if entry.get("max_ask") is not None
+                    else "and a price that still pays after the fee."
+                )
+            )
+            if entry.get("early_chance") and mins > SAFE_MAX_MINUTES_LEFT
+            else (
+                f"The main buy needs {favored} at least {min_chance:.0%}, BTC on that side of the target, "
+                f"and an ask {_ask_range(entry)}."
+                if entry.get("max_ask") is not None
+                else f"The main buy needs {favored} at least {min_chance:.0%}, BTC on that side of the target, and a price that still pays after the fee."
+            )
+        )
     )
-    if high == "UP":
-        return result(
-            "BUY UP",
-            "up",
-            "Paper-buy the Up contract",
-            (
-                f"The bot gives Up {_pct(p_up)}, above the 69% cap. "
-                "The chart or pattern still supports Up, and BTC is already above the target, "
-                "so this is treated as a safe paper buy."
-            ),
-            [
-                "The bot ignores the contract price when it decides.",
-                _gap_text(spot, strike),
-                _chart_text(chart),
-                _pattern_text(pattern),
-            ],
-        )
-    if high == "DOWN":
-        return result(
-            "BUY DOWN",
-            "down",
-            "Paper-buy the Down contract",
-            (
-                f"The bot gives Down {_pct(p_down)}, above the 69% cap. "
-                "The chart or pattern still supports Down, and BTC is already below the target, "
-                "so this is treated as a safe paper buy."
-            ),
-            [
-                "The bot ignores the contract price when it decides.",
-                _gap_text(spot, strike),
-                _chart_text(chart),
-                _pattern_text(pattern),
-            ],
-        )
     return result(
         "DO NOT BUY",
         "wait",
         "No paper buy on this scan",
         (
+            f"{_edge_text(favored_p, favored_ask)} "
             f"The bot currently favors {favored} at {_pct(favored_p)}. "
-            f"{_band_text(favored_p)} "
-            "A high chance needs the chart or pattern on that same side."
+            f"Would pick {favored} at {_money(favored_ask)}. {wait_reason}"
         ),
         [
             "DO NOT BUY is the action. The Up percent is the model's chance, not a buy signal.",
             _gap_text(spot, strike),
             _chart_text(chart),
             _pattern_text(pattern),
-            "Kalshi asks are the prices to buy those contracts. The bot does not use them to decide.",
+            (
+                "The desk skips the window unless the call is sure enough, BTC is on that side, and the price still pays."
+            ),
         ],
     )
 

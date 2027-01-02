@@ -23,13 +23,17 @@ from kalshi_btc import broker
 from kalshi_btc.autotrade import KalshiError, check_key
 from kalshi_btc import config
 from kalshi_btc.config import POLL_SECONDS
-from kalshi_btc.db import connect
+from kalshi_btc.changelog import ensure_logs, recent
+from kalshi_btc.db import connect, load_epoch
 from kalshi_btc.live import latest_live
 from kalshi_btc.runner import running as collector_running
 from kalshi_btc.runner import start as start_collector
 from kalshi_btc.runner import stop as stop_collector
 from kalshi_btc.scalp import pnl_if_sold
-from kalshi_btc.score import accuracy, brier, window_rows
+from kalshi_btc.learn import load_rule, review_time, review_votes, voter_record
+from kalshi_btc.panel import buy_checks, score_report, today_stats
+from kalshi_btc.shadow import rule_label
+from kalshi_btc.score import accuracy, brier
 from kalshi_btc.settings import apply_exit_settings, load_exit_settings, save_exit_settings
 from kalshi_btc.trade_log import paper_exit_detail
 from kalshi_btc.train import load_model
@@ -233,7 +237,11 @@ def _short_reason(action):
     if not text:
         return ""
     sentence = text.split(". ")[0].rstrip(".")
-    return f"<div class='think'>{esc(sentence)}.</div>"
+    extra = ""
+    marker = "Would pick "
+    if marker in text:
+        extra = "<div class='think'>" + esc(text[text.index(marker):].split(". ")[0].rstrip(".")) + ".</div>"
+    return f"<div class='think'>{esc(sentence)}.</div>" + extra
 
 
 def render_live_card(view):
@@ -269,7 +277,8 @@ def render_live_card(view):
         bid = holding.get("bid")
         if bid is not None and bid <= 0:
             bid = None
-        mark = None if bid is None else bid - holding["price"]
+        count = holding.get("count") or 1
+        mark = None if bid is None else count * (bid - holding["price"])
         mark_pct = None if bid is None or not holding["price"] else (bid / holding["price"] - 1) * 100
         mark_tone = "flat" if mark is None else "up" if mark > 0 else "down" if mark < 0 else "flat"
         p_up = holding.get("kalshi_up")
@@ -277,6 +286,7 @@ def render_live_card(view):
         mark_text = signed(mark)
         if mark_pct is not None:
             mark_text += f"  {mark_pct:+.0f}%"
+        paid = holding.get("paid")
         return (
             head
             + "<div class='quote'>"
@@ -284,6 +294,11 @@ def render_live_card(view):
             + f"<div><span>Entry</span><b>{quote(holding['price'])}</b></div>"
             + f"<div><span>Sell now</span><b>{quote(bid)}</b></div>"
             + f"<div><span>Mark</span><b class='{mark_tone}'>{mark_text}</b></div>"
+            + "</div>"
+            + "<div class='quote'>"
+            + f"<div><span>Contracts</span><b>{count}</b></div>"
+            + f"<div><span>Paid</span><b>{'n/a' if paid is None else f'${paid:.2f}'}</b></div>"
+            + f"<div><span>Buy-in</span><b>${(holding.get('budget') or paid or 0):.0f}</b></div>"
             + "</div>"
             + _bar("Kalshi Up", p_up, "up")
             + _bar("Kalshi Down", p_down, "down")
@@ -321,12 +336,63 @@ def render_live_card(view):
         + "<div class='quote'>"
         + f"<div><span>Up ask</span><b>{quote(snapshot.get('yes_ask'))}</b></div>"
         + f"<div><span>Down ask</span><b>{quote(snapshot.get('no_ask'))}</b></div>"
+        + f"<div><span>Next buy-in</span><b>${view.get('buy_in', 5):.0f}</b></div>"
         + "</div></div>"
     )
 
 
+def render_goal(stats):
+    """Today's results against the goal: win often, and trade most windows."""
+
+    def cell(label, value, note="", tone=""):
+        return (
+            f"<div><span>{esc(label)}</span><b class='{tone}'>{esc(value)}</b>"
+            f"<i>{esc(note)}</i></div>"
+        )
+
+    pnl = stats["pnl"]
+    streak = stats["streak"]
+    used = stats["stop_used"]
+    limit = stats["stop_limit"]
+    width = 0 if not limit else min(100, used / limit * 100)
+    stopped = bool(limit) and used >= limit
+    return (
+        "<div class='statline goal-stats'>"
+        + cell("Win rate", chance(stats["win_rate"]), f"{stats['wins']} of {stats['closed']} today")
+        + cell("Traded", chance(stats["traded_share"]), f"{stats['traded']} of {stats['windows']} windows")
+        + cell(
+            "Streak",
+            "0" if not streak else f"{abs(streak)} {'won' if streak > 0 else 'lost'}",
+            "in a row",
+            "up" if streak > 0 else "down" if streak < 0 else "",
+        )
+        + cell("Today P&L", signed(pnl), "paper", "up" if pnl > 0 else "down" if pnl < 0 else "")
+        + "</div><div class='stop-use'>"
+        f"<div class='split muted'><span>{'Daily stop reached, buys are paused' if stopped else 'Daily stop used'}</span>"
+        f"<span>${used:.2f} of ${limit:.0f}</span></div>"
+        f"<div class='meter down'><span style='width:{width:.0f}%'></span></div></div>"
+    )
+
+
+def render_checks(checks):
+    if not checks:
+        return ""
+    rows = "".join(
+        f"<div class='check {'ok' if passed else 'no'}'>"
+        f"<span>{'&#10003;' if passed else '&#10007;'} {esc(label)}</span><b>{esc(detail)}</b></div>"
+        for label, passed, detail in checks
+    )
+    missing = sum(not passed for _label, passed, _detail in checks)
+    title = "Ready to buy" if not missing else f"Waiting on {missing} of {len(checks)}"
+    return f"<div class='checks'><div class='kicker'>{title}</div>{rows}</div>"
+
+
 def trade_values(row):
-    cost = float(row["price"]) + float(row["fee"] or 0)
+    count = row.get("contracts")
+    if count is None or (isinstance(count, float) and pd.isna(count)):
+        count = 1
+    count = max(1, int(count))
+    cost = float(row["price"]) * count + float(row["fee"] or 0)
     if pd.isna(row["pnl"]):
         return {
             "status": "open",
@@ -336,13 +402,14 @@ def trade_values(row):
         }
     if row["exit_price"] is not None and not pd.isna(row["exit_price"]):
         exit_price = float(row["exit_price"])
-        back = exit_price - float(row["exit_fee"] or 0)
+        back = exit_price * count - float(row["exit_fee"] or 0)
         status = row["exit_reason"] or "SOLD"
     else:
         won = (row["side"] == "UP" and row["result"] == "yes") or (
             row["side"] == "DOWN" and row["result"] == "no"
         )
-        exit_price = back = 1.0 if won else 0.0
+        exit_price = 1.0 if won else 0.0
+        back = exit_price * count
         status = "SETTLED WIN" if won else "SETTLED LOSS"
     return {
         "exit": exit_price,
@@ -636,18 +703,104 @@ def _extra_special_table(trades, quotes, snapshots):
     )
     html = [
         "<div class='kicker' style='margin-top:0.7rem'>Hold and reverse</div>",
-        "<table class='scalp-table extra-table'><thead><tr><th>Test</th><th>PnL</th></tr></thead><tbody>",
+        "<table class='scalp-table extra-table'><thead><tr><th>Test</th><th>PnL</th><th>Closed</th><th>Win rate</th></tr></thead><tbody>",
     ]
     for style, label in rows:
         group = trades[trades["style"] == style] if "style" in trades.columns else trades.iloc[0:0]
         if group.empty:
-            html.append(f"<tr><td>{esc(label)}</td><td>next buy</td></tr>")
+            html.append(f"<tr><td>{esc(label)}</td><td>next buy</td><td></td><td></td></tr>")
             continue
-        cell = _extra_pnl_cell(group, quotes, snapshots)
-        value = cell.replace("<td", "<td", 1)
-        html.append(f"<tr><td>{esc(label)}</td>{value}</tr>")
+        html.append(_special_summary_row(label, group, quotes, snapshots))
     html.append("</tbody></table>")
+    html.append(_reverse_detail(trades, quotes, snapshots))
     return "".join(html)
+
+
+def _closed_stats(group, quotes, snapshots):
+    total = 0.0
+    closed = 0
+    wins = 0
+    for row in group.itertuples(index=False):
+        if row.pnl is not None and not pd.isna(row.pnl):
+            made = float(row.pnl)
+            total += made
+            closed += 1
+            wins += int(made > 0)
+            continue
+        bid = _scalp_bid(row.ticker, row.side, quotes, snapshots)
+        if bid is None:
+            continue
+        made, _fee = pnl_if_sold(float(row.price), float(row.fee), int(row.count), bid)
+        if made is not None:
+            banked = float(row.banked) if hasattr(row, "banked") and not pd.isna(getattr(row, "banked", 0)) else 0.0
+            total += banked + made
+    return total, closed, wins
+
+
+def _special_summary_row(label, group, quotes, snapshots):
+    total, closed, wins = _closed_stats(group, quotes, snapshots)
+    tone = "up" if total > 0 else "down" if total < 0 else ""
+    rate = "n/a" if closed == 0 else f"{wins / closed:.0%}"
+    return (
+        f"<tr><td>{esc(label)}</td>"
+        f"<td class='{tone}'>{signed(total)}</td>"
+        f"<td>{closed}</td><td>{rate}</td></tr>"
+    )
+
+
+def _reverse_detail(trades, quotes, snapshots):
+    if trades.empty or "style" not in trades.columns:
+        return ""
+    group = trades[trades["style"] == "reverse"]
+    if group.empty:
+        return ""
+    closed = group[group["pnl"].notna()]
+    flipped = closed[closed["reversed"].fillna(0).astype(int) == 1] if "reversed" in closed.columns else closed.iloc[0:0]
+    rode = closed[closed["reversed"].fillna(0).astype(int) == 0] if "reversed" in closed.columns else closed
+    hold = trades[trades["style"] == "hold"]
+    flip_pnl = float(flipped["pnl"].sum()) if not flipped.empty else 0.0
+    ride_pnl = float(rode["pnl"].sum()) if not rode.empty else 0.0
+    hold_pnl = float(hold[hold["pnl"].notna()]["pnl"].sum()) if not hold.empty else 0.0
+    lines = [
+        "<div class='kicker' style='margin-top:0.85rem'>Calculated reverse detail</div>",
+        "<div class='muted'>The reverse test is a separate mode. It opens only after the main high-accuracy buy, then flips only if the other side is priced, confirmed, and worth more than holding.</div>",
+        "<div class='quote'>",
+        f"<div><span>Closed</span><b>{len(closed)}</b></div>",
+        f"<div><span>Reversed</span><b>{len(flipped)}</b></div>",
+        f"<div><span>Reverse P&L</span><b>{signed(flip_pnl)}</b></div>",
+        f"<div><span>Rode without flip</span><b>{len(rode)}</b></div>",
+        f"<div><span>Ride P&L</span><b>{signed(ride_pnl)}</b></div>",
+        f"<div><span>Ride-to-close P&L</span><b>{signed(hold_pnl)}</b></div>",
+        "</div>",
+    ]
+    if closed.empty:
+        return "".join(lines)
+    rows = []
+    ordered = closed.copy()
+    ordered["stamp"] = ordered["exit_ts"].fillna(ordered["ts"])
+    ordered = ordered.sort_values("stamp", ascending=False)
+    for row in ordered.itertuples(index=False):
+        when = pd.to_datetime(row.stamp, unit="s", utc=True).tz_convert("America/Los_Angeles").strftime("%H:%M")
+        made = float(row.pnl)
+        flipped_text = "yes" if int(getattr(row, "reversed", 0) or 0) else "no"
+        rows.append(
+            "<tr>"
+            f"<td>{when}</td>"
+            f"<td>{esc(row.side)}</td>"
+            f"<td>{flipped_text}</td>"
+            f"<td>${float(row.paid):.2f}</td>"
+            f"<td class='{tone_for(made)}'>{signed(made)}</td>"
+            f"<td>{esc(row.exit_reason or 'SETTLEMENT')}</td>"
+            "</tr>"
+        )
+    lines.append(
+        "<table class='scalp-table'><thead><tr>"
+        "<th>Time</th><th>Side</th><th>Flipped</th><th>Paid</th><th>Made</th><th>Exit</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+    )
+    return "".join(lines)
 
 
 def _scalp_bid(ticker, side, quotes, snapshots):
@@ -783,6 +936,43 @@ def _scalp_table(closed):
     )
 
 
+def _log_lines(title, rows, empty):
+    lines = [f"<div class='kicker'>{esc(title)}</div>"]
+    if not rows:
+        lines.append(f"<div class='empty'>{esc(empty)}</div>")
+        return "".join(lines)
+    for row in rows:
+        when = pd.to_datetime(row["ts"], unit="s", utc=True).tz_convert(
+            "America/Los_Angeles"
+        ).strftime("%b %d %H:%M:%S")
+        lines.append(
+            "<div class='logrow'>"
+            f"<span>{when}</span><b>{esc(row['event'])}</b>"
+            f"<span>{esc(row['detail'] or '')}</span></div>"
+        )
+    return "".join(lines)
+
+
+def render_desk_logs(change_rows, rule_rows, edit_rows, decision_rows):
+    decisions = []
+    for row in decision_rows:
+        edge = "n/a" if row["edge"] is None else f"{row['edge']:.3f}"
+        bought = "bought" if row["bought"] else "no buy"
+        decisions.append(
+            {
+                "ts": row["ts"],
+                "event": row["signal"] or "SKIP",
+                "detail": f"{row['ticker']} edge {edge}, {bought}",
+            }
+        )
+    return (
+        _log_lines("Change log", change_rows, "Changes appear after the desk records one.")
+        + _log_lines("Rule log", rule_rows, "Rules appear after the desk records one.")
+        + _log_lines("Rule decisions", decisions, "Rule decisions appear after the next scan.")
+        + _log_lines("Edit log", edit_rows, "Edits appear after a setting changes.")
+    )
+
+
 def render_trade_logs(trades, logs):
     """Closed-trade log lines, including older trades that predate paper_log."""
     logged = {
@@ -845,9 +1035,9 @@ def render_history(show):
     )
 
 
-def render_score(windows, view, model_state):
+def _score_body(windows, closed=0, wins=0, pnl=None, empty="Scores appear after windows settle."):
     if not windows:
-        body = "<div class='empty'>Scores appear after windows settle.</div>"
+        body = f"<div class='empty'>{empty}</div>"
     else:
         model = []
         market = []
@@ -856,11 +1046,16 @@ def render_score(windows, view, model_state):
             midpoint = (row["yes_bid"] + row["yes_ask"]) / 2
             model.append((row["p_up"], outcome))
             market.append((midpoint, outcome))
-        wins = ""
-        if view["closed_trades"]:
-            wins = (
+        extra = ""
+        if closed:
+            extra = (
                 "<div><span>Profitable exits</span>"
-                f"<b>{view['wins'] / view['closed_trades']:.0%}</b></div>"
+                f"<b>{wins / closed:.0%}</b></div>"
+            )
+        if pnl is not None:
+            extra += (
+                "<div><span>Paper P&L</span>"
+                f"<b>{signed(pnl)}</b></div>"
             )
         body = (
             "<div class='quote'>"
@@ -868,16 +1063,256 @@ def render_score(windows, view, model_state):
             f"<div><span>Model Brier</span><b>{brier(model):.3f}</b></div>"
             f"<div><span>Market Brier</span><b>{brier(market):.3f}</b></div>"
             f"<div><span>Model hit</span><b>{accuracy(model):.0%}</b></div>"
-            + wins
+            + extra
             + "</div>"
             "<div class='muted'>Lower Brier is better.</div>"
         )
-    live = "trained" if model_state.get("active") else "baseline"
+    return body
+
+
+def _review_html(review):
+    if not review:
+        return ""
+
+    def money(item):
+        return f"${item['pnl']:.2f} from {item['trades']} buys"
+
     return (
-        body
+        "<div class='muted train'>Buy-rule review, first buy held to settlement after fees</div>"
+        f"<div class='muted'>High-accuracy buy: {money(review['safe'])}</div>"
+        f"<div class='muted'>Old band: {money(review['v2'])}</div>"
+        f"<div class='muted'>Separate price test: {money(review['v3'])}</div>"
+        f"<div class='muted'>Later {review['later_windows']} windows, high-accuracy buy: {money(review['later_safe'])}</div>"
+        f"<div class='muted'>Later {review['later_windows']} windows, old band: {money(review['later_v2'])}</div>"
+        f"<div class='muted'>Later {review['later_windows']} windows, price test: {money(review['later_v3'])}</div>"
+        f"<div class='muted'>{esc(review['verdict'])}</div>"
+    )
+
+
+def render_score(
+    windows,
+    view,
+    model_state,
+    review=None,
+    votes=None,
+    voters=None,
+    last_review=None,
+    time_rule=None,
+    shadow=None,
+    v3=None,
+    stops=None,
+    explore=None,
+):
+    live = "trained" if model_state.get("active") else "baseline"
+    v3_html = ""
+    if v3:
+        paper = v3.get("paper") or {}
+        v3_html = (
+            "<div class='kicker'>v3 scores</div>"
+            "<div class='muted'>These scores start with the $5 buy-in desk. Earlier scores stay below.</div>"
+            + _score_body(
+                v3.get("windows") or [],
+                paper.get("closed", 0),
+                paper.get("wins", 0),
+                paper.get("pnl"),
+                "v3 scores appear after the next windows settle.",
+            )
+            + _review_html(v3.get("review"))
+            + _shadow_review(v3.get("shadow"))
+        )
+    earlier = (
+        "<div class='kicker train'>Earlier scores</div>"
+        + _score_body(windows, view["closed_trades"], view["wins"])
         + f"<div class='muted train'>Training: {esc(model_state.get('reason', 'not trained yet'))}</div>"
         + f"<div class='muted'>Live model: {live}</div>"
+        + _review_html(review)
+        + _candle_study(model_state)
+        + _vote_review(votes, voters, last_review)
+        + _time_review(time_rule)
+        + _shadow_review(shadow)
+        + _stop_notes(stops)
+        + _explore_review(explore)
     )
+    return v3_html + earlier
+
+
+def _explore_review(explore):
+    if not explore:
+        return ""
+    lines = [
+        "<div class='muted train'>Training buys, separate from today's main P&L. These open when the main rule skips.</div>",
+        (
+            f"<div class='muted'>Closed training buys: {explore.get('closed', 0)}. "
+            f"Open training buys: {explore.get('open', 0)}.</div>"
+        ),
+    ]
+    if not explore.get("rules"):
+        lines.append(
+            "<div class='muted'>Training buys start on the next skipped window that still clears a nearby rule.</div>"
+        )
+        return "".join(lines)
+    for item in explore.get("rules") or []:
+        rate = "n/a" if item.get("win_rate") is None else f"{item['win_rate']:.0%}"
+        lines.append(
+            f"<div class='muted'>{item['label']}: {item['trades']} closed, "
+            f"win rate {rate}, ${item['pnl']:.2f}, {item['open']} open</div>"
+        )
+    return "".join(lines)
+
+
+def _stop_notes(stops):
+    if not stops:
+        return ""
+    lines = [
+        "<div class='muted train'>Theoretical stops, recorded only. Paper trades still hold to settlement.</div>",
+        (
+            f"<div class='muted'>Scored hold paths: {stops.get('scored', 0)}. "
+            f"Older trades without a hold path: {stops.get('missing_path', 0)}.</div>"
+        ),
+    ]
+    if not stops.get("scored"):
+        lines.append(
+            "<div class='muted'>Stop notes start with the next paper buy. A stop stays off until those notes show it would keep more money.</div>"
+        )
+        return "".join(lines)
+    if not stops.get("ready"):
+        lines.append(
+            "<div class='muted'>These notes stay data only until more held trades settle.</div>"
+        )
+    for level in stops.get("levels") or []:
+        if not level.get("trades"):
+            continue
+        lines.append(
+            f"<div class='muted'>{level['stop_pct']:.0f}% stop: {level['trades']} trades, "
+            f"saved {level['saved']}, sold a bounce-back {level['bounced']}, "
+            f"never hit {level['held']}, hold ${level['hold_pnl']:.2f}, "
+            f"stop ${level['stop_pnl']:.2f}, difference ${level['net']:.2f}</div>"
+        )
+    return "".join(lines)
+
+
+def _shadow_review(shadow):
+    if not shadow:
+        return ""
+    rate = (
+        "n/a"
+        if not shadow.get("shadow_trades")
+        else f"{shadow['shadow_wins'] / shadow['shadow_trades']:.0%}"
+    )
+    lines = [
+        "<div class='muted train'>Skipped-window review, favored pick held to settlement after fees</div>",
+        "<div class='muted'>The goal is the highest win rate while still buying in most windows. Another rule goes live only if it buys in at least half of the scored windows and beats the default win rate by 2 points.</div>",
+        f"<div class='muted'>Live entry rule: {esc(shadow.get('label') or shadow.get('rule', 'safe90'))}</div>",
+        f"<div class='muted'>{esc(shadow.get('reason', ''))}</div>",
+        (
+            f"<div class='muted'>Late favored picks: {shadow.get('shadow_trades', 0)} settled windows, "
+            f"win rate {rate}, ${shadow.get('shadow_pnl', 0):.2f}</div>"
+        ),
+        (
+            f"<div class='muted'>Would-have buys under the live rule: {shadow.get('entry_trades', 0)} "
+            f"{'window' if shadow.get('entry_trades', 0) == 1 else 'windows'}, "
+            f"${shadow.get('entry_pnl', 0):.2f}</div>"
+        ),
+        (
+            f"<div class='muted'>Skipped high-chance prices: {shadow.get('miss_trades', 0)} "
+            f"{'window' if shadow.get('miss_trades', 0) == 1 else 'windows'}, "
+            f"${shadow.get('miss_pnl', 0):.2f}</div>"
+        ),
+    ]
+    ranked = sorted(
+        (shadow.get("scores") or {}).items(),
+        key=lambda item: (
+            item[1].get("win_rate") or 0,
+            item[1].get("pnl") or 0,
+            item[1].get("trades") or 0,
+        ),
+        reverse=True,
+    )
+    shown = [item for item in ranked if (item[1].get("trades") or 0) > 0][:8]
+    live_rule = shadow.get("rule")
+    if live_rule and live_rule not in {rule for rule, _item in shown} and live_rule in (shadow.get("scores") or {}):
+        shown.append((live_rule, shadow["scores"][live_rule]))
+    for rule, item in shown:
+        rule_rate = "n/a" if item.get("win_rate") is None else f"{item['win_rate']:.0%}"
+        lines.append(
+            f"<div class='muted'>{rule_label(rule)}: {item['trades']} buys, "
+            f"win rate {rule_rate}, ${item['pnl']:.2f}</div>"
+        )
+    for row in shadow.get("recent") or []:
+        if row.get("why"):
+            lines.append(f"<div class='muted'>{esc(row['why'])}</div>")
+        elif row.get("best_side"):
+            ask = "n/a" if row.get("best_ask") is None else (
+                f"{row['best_ask']:.3f}" if abs(row["best_ask"] * 100 - round(row["best_ask"] * 100)) > 1e-9 else f"{row['best_ask']:.2f}"
+            )
+            chance = "n/a" if row.get("best_chance") is None else f"{row['best_chance']:.0%}"
+            lines.append(
+                f"<div class='muted'>Open window peak so far {esc(row['best_side'])} at {ask}, "
+                f"chance {chance}, skip: {esc(row.get('skip_reason') or '')}</div>"
+            )
+    return "".join(lines)
+
+
+def _time_review(time_rule):
+    if not time_rule:
+        return ""
+    lines = [
+        "<div class='muted train'>Time-in-window review</div>",
+        f"<div class='muted'>Live time rule: {esc(time_rule.get('rule', 'flat'))}</div>",
+        f"<div class='muted'>{esc(time_rule.get('reason', ''))}</div>",
+    ]
+    later = time_rule.get("later_scores") or {}
+    for rule, label in (("flat", "same 5% edge"), ("early8", "8% edge before 10 minutes left")):
+        item = later.get(rule)
+        if not item:
+            continue
+        rate = "n/a" if item.get("win_rate") is None else f"{item['win_rate']:.0%}"
+        lines.append(
+            f"<div class='muted'>Later {label}: {item['trades']} trades, "
+            f"win rate {rate}, ${item['pnl']:.2f}</div>"
+        )
+    return "".join(lines)
+
+
+def _vote_review(votes, voters, last_review):
+    if not votes:
+        return ""
+    lines = [
+        "<div class='muted train'>Vote review of closed paper trades</div>",
+        f"<div class='muted'>Live vote rule: {esc(votes.get('rule', 'price'))}</div>",
+        f"<div class='muted'>{esc(votes.get('reason', ''))}</div>",
+    ]
+    later = votes.get("later_scores") or {}
+    for rule in ("price", "agree2", "chart", "candle", "trend"):
+        item = later.get(rule)
+        if not item:
+            continue
+        rate = "n/a" if item.get("win_rate") is None else f"{item['win_rate']:.0%}"
+        lines.append(
+            f"<div class='muted'>Later {rule}: {item['trades']} trades, "
+            f"win rate {rate}, ${item['pnl']:.2f}</div>"
+        )
+    for item in voters or []:
+        lines.append(
+            f"<div class='muted'>{esc(item['voter'])} agreed on {item['trades']} closed trades, "
+            f"win rate {item['win_rate']:.0%}, ${item['pnl']:.2f}</div>"
+        )
+    if last_review:
+        lines.append(f"<div class='muted'>Last trade: {esc(last_review)}</div>")
+    return "".join(lines)
+
+
+def _candle_study(model_state):
+    study = model_state.get("candle_study") or []
+    if not study:
+        return ""
+    lines = ["<div class='muted train'>Later-window candle readings</div>"]
+    for item in study[:8]:
+        lines.append(
+            f"<div class='muted'>{esc(item['name'])} {esc(item['side'])}: "
+            f"{item['windows']} windows, settled up {item['up_rate']:.0%}</div>"
+        )
+    return "".join(lines)
 
 
 def render_auto_page():
@@ -1187,6 +1622,16 @@ st.markdown(
       .statline div span { display: block; color: #8d877e; font-size: 0.7rem; letter-spacing: 0.12em;
                            text-transform: uppercase; }
       .statline div b { font-family: "IBM Plex Mono", monospace; font-size: 1.25rem; font-weight: 500; }
+      .goal-stats div i { display: block; color: #8d877e; font-size: 0.7rem; font-style: normal; }
+      .goal-stats div b { font-size: 1.1rem; white-space: nowrap; }
+      .stop-use { max-width: 460px; margin-bottom: 0.7rem; }
+      .checks { margin-top: 0.9rem; }
+      .check { display: flex; justify-content: space-between; gap: 0.8rem;
+               padding: 0.28rem 0; font-size: 0.85rem; border-bottom: 1px solid #2a2c30; }
+      .check b { font-family: "IBM Plex Mono", monospace; font-weight: 500; font-size: 0.78rem; }
+      .check.ok span { color: #3dbe7a; }
+      .check.no span { color: #e25b4a; }
+      [data-stale="true"] { opacity: 1 !important; transition: none !important; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -1197,7 +1642,7 @@ st.markdown(
     <div class="brand">
       <div>
         <h1>KXBTC <span>15M</span></h1>
-        <p>Paper desk beside Kalshi</p>
+        <p>High-accuracy paper desk</p>
       </div>
       <div class="paper">PAPER</div>
     </div>
@@ -1308,10 +1753,27 @@ if "autostarted" not in st.session_state:
 @st.fragment(run_every=2)
 def live_panel():
     conn = connect(ROOT / "btc15m.db")
+    ensure_logs(conn)
     apply_exit_settings(conn)
     view = latest_live(conn)
     model_state = load_model(conn)
-    windows = window_rows(conn)
+    stats = today_stats(conn)
+    checks = buy_checks(conn, view)
+    change_rows = recent(conn, "change")
+    rule_rows = recent(conn, "rule")
+    edit_rows = recent(conn, "edit")
+    decision_rows = conn.execute(
+        """
+        SELECT ts, ticker, signal, edge, bought
+        FROM decision_log
+        ORDER BY id DESC
+        LIMIT 30
+        """
+    ).fetchall()
+    last = conn.execute(
+        "SELECT why FROM trade_reviews ORDER BY ts DESC LIMIT 1"
+    ).fetchone()
+    last_review = None if last is None else last["why"]
     snapshots = pd.read_sql_query(
         "SELECT * FROM snapshots ORDER BY ts DESC LIMIT 200", conn
     )
@@ -1322,6 +1784,7 @@ def live_panel():
     scalp_trades = pd.read_sql_query(
         "SELECT * FROM scalp_trades ORDER BY ts DESC, budget, target", conn
     )
+    epoch = load_epoch(conn)
     scalp_quotes = pd.read_sql_query("SELECT * FROM live_quotes", conn)
     open_trades = pd.read_sql_query(
         "SELECT ticker, ts FROM paper_trades WHERE pnl IS NULL", conn
@@ -1334,18 +1797,9 @@ def live_panel():
     conn.close()
 
     today = today_pt()
-    today_closed = trades[
-        trades["pnl"].notna() & trades.apply(trade_day, axis=1).eq(today)
-    ] if not trades.empty else trades
-    today_pnl = float(today_closed["pnl"].sum()) if not today_closed.empty else 0.0
-    pnl_tone = "up" if today_pnl > 0 else "down" if today_pnl < 0 else ""
-    st.markdown(
-        "<div class='statline'>"
-        f"<div><span>Today P&L</span><b class='{pnl_tone}'>{signed(today_pnl)}</b></div>"
-        f"<div><span>Closed today</span><b>{len(today_closed)}</b></div>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
+    if epoch is not None and not scalp_trades.empty:
+        scalp_trades = scalp_trades[scalp_trades["ts"] >= epoch]
+    st.markdown(render_goal(stats), unsafe_allow_html=True)
 
     running = (
         collector_running() or view.get("heartbeat_fresh")
@@ -1358,7 +1812,7 @@ def live_panel():
 
     with live_tab:
         st.markdown(
-            "<div class='narrow-panel'>" + render_live_card(view) + "</div>",
+            "<div class='narrow-panel'>" + render_live_card(view) + render_checks(checks) + "</div>",
             unsafe_allow_html=True,
         )
 
@@ -1406,13 +1860,11 @@ def live_panel():
             unsafe_allow_html=True,
         )
 
-    with score_tab:
+    with history_tab:
         st.markdown(
-            "<div class='narrow-panel'>" + render_score(windows, view, model_state) + "</div>",
+            "<div class='narrow-panel'>" + render_desk_logs(change_rows, rule_rows, edit_rows, decision_rows) + "</div>",
             unsafe_allow_html=True,
         )
-
-    with history_tab:
         st.markdown("<div class='narrow-panel'><div class='kicker'>Logs</div>", unsafe_allow_html=True)
         st.markdown(
             "<div class='narrow-panel'>" + render_trade_logs(trades, paper_logs) + "</div>",
@@ -1426,6 +1878,30 @@ def live_panel():
                 "<div class='narrow-panel'>" + render_history(show) + "</div>",
                 unsafe_allow_html=True,
             )
+
+    # Drawn last: the first scoring after a window settles takes a few seconds,
+    # and the rest of the page should not wait for it.
+    with score_tab:
+        conn = connect(ROOT / "btc15m.db")
+        report = score_report(conn)
+        conn.close()
+        st.markdown(
+            "<div class='narrow-panel'>" + render_score(
+                report["windows"],
+                view,
+                model_state,
+                report["review"],
+                report["votes"],
+                report["voters"],
+                last_review,
+                report["time_rule"],
+                report["shadow"],
+                report["v3"],
+                report["stops"],
+                report["explore"],
+            ) + "</div>",
+            unsafe_allow_html=True,
+        )
 
 
 live_panel()

@@ -20,31 +20,36 @@ def accuracy(pairs):
     return correct / len(pairs)
 
 
-def window_rows(conn):
+def window_rows(conn, since=None):
     """One snapshot per settled window: the one closest to 8 minutes left.
 
     Snapshots from the same window are not independent, so window-level
-    scores are the ones to trust.
+    scores are the ones to trust. `since` keeps only snapshots from that
+    time onward, so a new score section can start clean.
     """
+    since = 0 if since is None else float(since)
     return conn.execute(
         """
         SELECT s.ticker, s.p_up, s.yes_bid, s.yes_ask, s.mins_left, r.result
         FROM snapshots s
         JOIN results r ON r.ticker = s.ticker
         WHERE r.result IN ('yes', 'no')
+          AND s.ts >= ?
           AND s.p_up IS NOT NULL
           AND s.yes_bid IS NOT NULL
           AND s.yes_ask IS NOT NULL
           AND s.id = (
               SELECT s2.id FROM snapshots s2
               WHERE s2.ticker = s.ticker
+                AND s2.ts >= ?
                 AND s2.p_up IS NOT NULL
                 AND s2.yes_bid IS NOT NULL
                 AND s2.yes_ask IS NOT NULL
               ORDER BY ABS(s2.mins_left - 8.0), s2.id
               LIMIT 1
           )
-        """
+        """,
+        (since, since),
     ).fetchall()
 
 

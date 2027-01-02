@@ -5,16 +5,23 @@ in dashboard.py.
 """
 
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from kalshi_btc import broker
+from kalshi_btc.backup import daily_backup
 from kalshi_btc.collector import check_hold, open_any_paper_trade, scan_once, settle
 from kalshi_btc.scalp import open_scalp_trades
 from kalshi_btc.config import HOLD_POLL_SECONDS, POLL_SECONDS
 from kalshi_btc.db import connect
+from kalshi_btc.research import backfill_results
 from kalshi_btc.settings import load_status, save_next_scan, set_status
+from kalshi_btc.changelog import ensure_logs
+from kalshi_btc.learn import review_time, review_votes
+from kalshi_btc.shadow import review_if_settled
+from kalshi_btc.stoplog import review_stop_notes
 from kalshi_btc.train import maybe_retrain, retrain
 
 
@@ -40,6 +47,16 @@ def _beat(conn):
         (str(os.getpid()),),
     )
     conn.commit()
+
+
+def _backup(conn):
+    """A failed backup must not stop the scanner."""
+    try:
+        saved = daily_backup(conn, ROOT / "backups")
+        if saved:
+            print(f"Saved a daily backup: {saved}")
+    except (OSError, sqlite3.Error) as exc:
+        print("Backup skipped:", exc)
 
 
 def heartbeat_fresh(conn):
@@ -99,25 +116,51 @@ def start():
 
         def loop():
             conn = connect(ROOT / "btc15m.db")
+            ensure_logs(conn)
             set_status(conn, "running")
             _beat(conn)
+            try:
+                added = backfill_results(conn)
+                if added:
+                    print(f"Backfilled {added} settled Kalshi windows.")
+            except Exception as exc:
+                print("Backfill skipped:", exc)
+            settled = settle(conn)
+            if settled:
+                print(f"Settled {settled} window(s) after backfill.")
             retrain(conn)
+            review_votes(conn)
+            review_time(conn)
+            reviewed = review_if_settled(conn, None)
+            review_stop_notes(conn)
             try:
                 while not stop.is_set():
+                    _backup(conn)
                     status, _detail = load_status(conn)
                     if status == "stopped":
                         break
-                    holding = position_open(conn)
-                    wait_for = HOLD_POLL_SECONDS if holding else POLL_SECONDS
+                    holding = open_any_paper_trade(conn) is not None or broker.open_live_trade(
+                        conn, broker.load_broker(conn)["env"]
+                    ) is not None
+                    wait_for = HOLD_POLL_SECONDS if holding or open_scalp_trades(conn) else POLL_SECONDS
                     try:
                         set_status(conn, "scanning")
                         _beat(conn)
                         if holding:
                             check_hold(conn)
-                            settle(conn)
+                            maybe_retrain(conn, settle(conn))
+                            review_votes(conn)
+                            review_time(conn)
+                            reviewed = review_if_settled(conn, reviewed)
                         else:
+                            # Keep scanning the window even if a separate scalp
+                            # test is open. The main desk still skips unless the
+                            # high-accuracy buy is sure enough and still pays.
                             scan_once(conn)
                             maybe_retrain(conn, settle(conn))
+                            review_votes(conn)
+                            review_time(conn)
+                            reviewed = review_if_settled(conn, reviewed)
                         set_status(conn, "waiting")
                         _beat(conn)
                     except Exception as exc:

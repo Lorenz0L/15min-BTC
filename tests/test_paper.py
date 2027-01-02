@@ -10,13 +10,17 @@ from kalshi_btc.collector import (
     maybe_exit_trade,
     maybe_paper_trade,
     open_paper_trade,
+    settle,
     settle_paper,
 )
 import requests
 
 from kalshi_btc.db import connect
+from kalshi_btc.fees import taker_fee
 from kalshi_btc.market_data import quotes_from_book
+from kalshi_btc.scalp import contracts_for_budget
 from kalshi_btc.score import brier, window_rows
+from kalshi_btc.stake import paper_budget
 
 
 class PaperTradeTests(unittest.TestCase):
@@ -48,17 +52,36 @@ class PaperTradeTests(unittest.TestCase):
         self.assertEqual(count, 1)
 
     def test_winning_up_trade_pays_one_dollar_minus_cost(self):
-        maybe_paper_trade(self.conn, "TEST-2", "UP", 0.70, 0.50, 0.52)
+        paper = maybe_paper_trade(self.conn, "TEST-2", "UP", 0.70, 0.50, 0.52)
         pnl = settle_paper(self.conn, "TEST-2", "yes")
         self.conn.commit()
-        # Buy at 0.50, fee rounds to 0.02, win pays 1.00.
-        self.assertAlmostEqual(pnl, 0.48)
+        count = contracts_for_budget(0.50, 5.0)
+        fee = taker_fee(0.50, count)
+        self.assertEqual(paper["budget"], 5.0)
+        self.assertEqual(paper["count"], count)
+        self.assertAlmostEqual(pnl, count * 1.0 - count * 0.50 - fee)
 
     def test_losing_trade_loses_price_plus_fee(self):
-        maybe_paper_trade(self.conn, "TEST-3", "DOWN", 0.30, 0.62, 0.40)
+        paper = maybe_paper_trade(self.conn, "TEST-3", "DOWN", 0.30, 0.62, 0.40)
         pnl = settle_paper(self.conn, "TEST-3", "yes")
         self.conn.commit()
-        self.assertAlmostEqual(pnl, -0.42)
+        count = contracts_for_budget(0.40, 5.0)
+        fee = taker_fee(0.40, count)
+        self.assertEqual(paper["count"], count)
+        self.assertAlmostEqual(pnl, -count * 0.40 - fee)
+
+    def test_two_losses_drop_the_next_buy_in_to_three_dollars(self):
+        for ticker, result in (("LOSS-1", "no"), ("LOSS-2", "no")):
+            maybe_paper_trade(self.conn, ticker, "UP", 0.70, 0.50, 0.52)
+            settle_paper(self.conn, ticker, result)
+        self.conn.commit()
+        self.assertEqual(paper_budget(self.conn), 3.0)
+        paper = maybe_paper_trade(self.conn, "NEXT", "UP", 0.70, 0.50, 0.52)
+        self.assertEqual(paper["budget"], 3.0)
+        self.assertEqual(paper["count"], contracts_for_budget(0.50, 3.0))
+        settle_paper(self.conn, "NEXT", "yes")
+        self.conn.commit()
+        self.assertEqual(paper_budget(self.conn), 5.0)
 
     def test_rising_floor_holds_past_take_profit_and_sells_on_a_drop(self):
         maybe_paper_trade(self.conn, "TEST-4", "UP", 0.60, 0.50, 0.52)
@@ -134,7 +157,15 @@ class PaperTradeTests(unittest.TestCase):
             "no_dollars": [["0.6900", "5.00"]],
         })
         self.assertEqual(
-            quotes, {"yes_bid": 0.30, "yes_ask": 0.31, "no_bid": 0.69, "no_ask": 0.70}
+            quotes,
+            {
+                "yes_bid": 0.30,
+                "yes_ask": 0.31,
+                "no_bid": 0.69,
+                "no_ask": 0.70,
+                "yes_ask_size": 5.00,
+                "no_ask_size": 5.00,
+            },
         )
         empty = quotes_from_book({"yes_dollars": [], "no_dollars": [["0.9990", "5"]]})
         self.assertEqual((empty["yes_bid"], empty["yes_ask"], empty["no_ask"]), (0.0, 0.001, 1.0))
@@ -152,6 +183,22 @@ class PaperTradeTests(unittest.TestCase):
             "SELECT event, detail FROM paper_log WHERE ticker = 'TEST-5' ORDER BY id"
         ).fetchall()
         self.assertEqual([row["event"] for row in logged], ["BUY", "STOP LOSS"])
+
+    def test_settle_scores_a_trade_after_the_result_was_already_stored(self):
+        maybe_paper_trade(self.conn, "TEST-BACKFILL", "DOWN", 0.80, 0.19, 0.80)
+        self.conn.execute(
+            "INSERT INTO results(ticker, result, rules) VALUES ('TEST-BACKFILL', 'no', 'rules')"
+        )
+        self.conn.commit()
+        with patch("kalshi_btc.collector.broker.settle", return_value=0):
+            updated = settle(self.conn)
+        row = self.conn.execute(
+            "SELECT pnl, result, exit_reason FROM paper_trades WHERE ticker = 'TEST-BACKFILL'"
+        ).fetchone()
+        self.assertEqual(updated, 1)
+        self.assertEqual(row["result"], "no")
+        self.assertEqual(row["exit_reason"], "SETTLEMENT")
+        self.assertGreater(row["pnl"], 0)
 
     def test_open_trade_hides_later_predictions_until_exit(self):
         maybe_paper_trade(self.conn, "TEST-6", "DOWN", 0.35, 0.62, 0.40)
@@ -185,11 +232,13 @@ class ScoreTests(unittest.TestCase):
         )
         conn.commit()
         rows = window_rows(conn)
+        later = window_rows(conn, since=4)
         conn.close()
         tmp.cleanup()
         self.assertEqual(len(rows), 1)
         self.assertAlmostEqual(rows[0]["mins_left"], 8.2)
         self.assertAlmostEqual(rows[0]["p_up"], 0.61)
+        self.assertEqual(later, [])
 
 
 if __name__ == "__main__":

@@ -57,6 +57,19 @@ class LiveViewTests(unittest.TestCase):
         self.assertEqual(view["action"]["label"], "HOLD")
         self.assertEqual(view["snapshot"]["signal"], "UP")
 
+    def test_closed_live_quote_does_not_replace_an_open_snapshot(self):
+        now = time.time()
+        self.add_snapshot(now, "SKIP", 0.52)
+        self.conn.execute(
+            "INSERT INTO live_quotes VALUES ('TEST-1', ?, -500, 0.0, 1.0, 0.0, 1.0)",
+            (now + 1,),
+        )
+        self.conn.commit()
+        view = latest_live(self.conn)
+        self.assertEqual(view["snapshot"]["mins_left"], 8)
+        self.assertEqual(view["snapshot"]["yes_ask"], 0.50)
+        self.assertEqual(view["action"]["label"], "DO NOT BUY")
+
     def test_hold_view_uses_kalshi_live_odds(self):
         now = time.time()
         self.add_snapshot(now, "UP", 0.60, yes_bid=0.48)
@@ -85,20 +98,24 @@ class LiveViewTests(unittest.TestCase):
         self.assertEqual(view["snapshot"]["signal"], "DOWN")
         self.assertEqual(view["closed_trades"], 1)
 
-    def test_action_says_buy_down_inside_the_band(self):
+    def test_action_skips_a_cheap_underdog(self):
         action = describe_action(
             {
                 "snapshot": {
-                    "mins_left": 8,
-                    "p_up": 0.40,
+                    "mins_left": 6,
+                    "p_up": 0.37,
                     "chart_side": "FLAT",
-                    "spot": 100,
+                    "spot": 99,
                     "strike": 100,
+                    "yes_ask": 0.30,
+                    "no_ask": 0.71,
                 },
                 "holding": None,
             }
         )
-        self.assertEqual(action["label"], "BUY DOWN")
+        self.assertEqual(action["label"], "DO NOT BUY")
+        self.assertIn("80%", action["thinking"])
+        self.assertIn("88", action["thinking"])
 
     def test_action_holds_without_showing_a_new_buy(self):
         action = describe_action(
@@ -111,42 +128,46 @@ class LiveViewTests(unittest.TestCase):
         self.assertNotIn("BUY", action["label"])
         self.assertNotIn("Model", action["seeing"])
 
-    def test_action_buys_high_down_when_chart_agrees(self):
+    def test_action_buys_high_down_when_the_ask_is_cheap_enough(self):
         action = describe_action(
             {
                 "snapshot": {
-                    "mins_left": 8,
-                    "p_up": 0.15,
+                    "mins_left": 6,
+                    "p_up": 0.08,
                     "chart_side": "DOWN",
                     "pattern": "FLAT",
                     "spot": 90,
                     "strike": 100,
+                    "yes_ask": 0.20,
+                    "no_ask": 0.80,
                 },
                 "holding": None,
             }
         )
         self.assertEqual(action["label"], "BUY DOWN")
-        self.assertIn("69%", action["thinking"])
+        self.assertIn("high-accuracy", action["thinking"])
 
-    def test_action_skips_high_up_when_pattern_fights(self):
+    def test_action_skips_high_up_when_the_ask_is_too_rich(self):
         action = describe_action(
             {
                 "snapshot": {
                     "mins_left": 8,
                     "p_up": 0.80,
-                    "chart_side": "FLAT",
-                    "pattern": "DOWN",
+                    "chart_side": "UP",
+                    "pattern": "UP",
                     "spot": 101,
                     "strike": 100,
+                    "yes_ask": 0.82,
+                    "no_ask": 0.20,
                 },
                 "holding": None,
             }
         )
         self.assertEqual(action["label"], "DO NOT BUY")
-        self.assertIn("69%", action["thinking"])
+        self.assertIn("edge", action["thinking"])
 
     def test_live_view_reports_the_next_scan(self):
-        self.add_snapshot(1, "SKIP", 0.20)
+        self.add_snapshot(1, "SKIP", 0.52)
         view = latest_live(self.conn)
         self.assertIsNotNone(view["seconds_to_scan"])
         self.assertEqual(view["action"]["headline"], "No paper buy on this scan")

@@ -73,6 +73,7 @@ def paper_exit_detail(row, stop_pct=None, take_pct=None):
         stop_price = float(row["price"]) * (1 - float(stop_pct) / 100)
     if reason == "TAKE PROFIT" and take_pct is not None:
         take_price = float(row["price"]) * (1 + float(take_pct) / 100)
+    count = row.get("contracts")
     return exit_detail(
         row["price"],
         row["fee"],
@@ -82,4 +83,5 @@ def paper_exit_detail(row, stop_pct=None, take_pct=None):
         reason=reason,
         stop_price=stop_price,
         take_price=take_price,
+        count=1 if count is None or count != count else int(count),
     )

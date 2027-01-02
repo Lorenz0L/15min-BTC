@@ -15,18 +15,36 @@ POLL_SECONDS = 10
 # While a paper trade is open, check the sell price this often.
 HOLD_POLL_SECONDS = 2
 
-# Buy decisions ignore the contract price. Paper P&L still subtracts the ask
-# and the estimated fee, so the score can show whether ignoring price lost money.
-# Buy when the model's chance for that side is inside this band.
-# Above MAX_PROB, still buy when the chart or pattern agrees and BTC is
-# already on that side of the target.
+# The live paper buy uses the scored high-chance rule with the highest win
+# rate, then the most profit. BTC must be on that side of the target.
+# SAFE_CHANCE is the floor used when a scan does not name a stricter rule.
+# The old band and the cheap-side price test stay available for review
+# and for the reverse mode.
 MIN_PROB = 0.55
 MAX_PROB = 0.69
+EDGE_MARGIN = 0.05
+SAFE_CHANCE = 0.80
+SAFE_EARLY_CHANCE = 0.95
+# No rule pays more than this. Above it, a win returns only pennies while a
+# loss still costs the whole buy-in.
+MAX_BUY_ASK = 0.95
+SAFE_MAX_MINUTES_LEFT = 8.0
+# Candidate only. Early in the window the same 5% edge is less settled, so
+# this larger margin is scored on later trades before it can go live.
+EARLY_MINUTES_LEFT = 10.0
+EARLY_EDGE_MARGIN = 0.08
+MAX_SPREAD = 0.04
+# A $5 buy can lose almost $5. The daily stop has to sit above two of those
+# losses, or the desk would halt before the $3 losing-streak size can trade.
+PAPER_DAILY_LOSS = 20.00
 
 # Retrain after windows settle. The live bot keeps the baseline formula until
 # the trained model beats it on later windows that were not used to fit it.
 MIN_TRAIN_WINDOWS = 24
-TRAIN_HOLDOUT_WINDOWS = 8
+# Eight windows let luck switch the model on and off several times a day.
+TRAIN_HOLDOUT_WINDOWS = 100
+# Refit this often inside the holdout test, to keep retraining quick.
+TRAIN_REFIT_EVERY = 10
 
 # Do not open a paper trade in the first or last part of the window.
 # The opening strike can post a little late, and the last minute is the
@@ -34,7 +52,11 @@ TRAIN_HOLDOUT_WINDOWS = 8
 MIN_MINUTES_LEFT = 1.5
 MAX_MINUTES_LEFT = 14.0
 
-# Paper trading assumes 1 contract, filled at the current ask.
+# Paper buys spend this many dollars, including the fee, filled at the ask.
+PAPER_BUY_IN = 5.00
+PAPER_STREAK_BUY_IN = 3.00
+PAPER_STREAK_LOSSES = 2
+# Fee helper default. Live paper buys pass the sized contract count.
 PAPER_CONTRACTS = 1
 
 # Early exit for paper trades, as a percent of the buy-in price.
